@@ -1,0 +1,11 @@
+rules_version = '2';
+
+// Phase 1 placeholder rules for local emulator development.
+// Production rules must enforce user-scoped paths (users/{uid}/...) and ownership checks.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

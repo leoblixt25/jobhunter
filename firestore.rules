@@ -1,0 +1,11 @@
+rules_version = '2';
+
+// Phase 1 placeholder rules for local emulator development.
+// Production rules must enforce strict tenant isolation and least privilege.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,53 @@
+# Firebase App Hosting configuration for JobHunter.
+# Sensitive values belong in Cloud Secret Manager / the Firebase console, never in this file.
+runConfig:
+  minInstances: 0
+  maxInstances: 10
+  concurrency: 80
+  cpu: 1
+  memoryMiB: 512
+
+env:
+  - variable: NEXT_PUBLIC_APP_NAME
+    value: JobHunter
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: NEXT_PUBLIC_APP_URL
+    value: https://jobhunter-583de.web.app
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: APP_URL
+    value: https://jobhunter-583de.web.app
+    availability:
+      - RUNTIME
+  - variable: NEXT_PUBLIC_FIREBASE_PROJECT_ID
+    value: jobhunter-583de
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN
+    value: jobhunter-583de.firebaseapp.com
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: NEXT_PUBLIC_USE_FIREBASE_EMULATORS
+    value: "false"
+    availability:
+      - BUILD
+      - RUNTIME
+
+# Set these in Firebase console > App Hosting > Settings > Environment.
+# Public client values (standard variables, inlined into the browser bundle):
+#   NEXT_PUBLIC_FIREBASE_API_KEY
+#   NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID
+#   NEXT_PUBLIC_FIREBASE_APP_ID
+#   NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET
+#
+# Secret values (Cloud Secret Manager, server-only):
+#   DATABASE_URL
+#   FIREBASE_PROJECT_ID
+#   FIREBASE_CLIENT_EMAIL
+#   FIREBASE_PRIVATE_KEY
+#   GEMINI_API_KEY

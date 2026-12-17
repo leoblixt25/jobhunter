@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "jobhunter-583de",
+    "production": "jobhunter-583de"
+  }
+}
