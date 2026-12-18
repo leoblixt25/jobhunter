@@ -29,6 +29,13 @@ export const educationSchema = z.object({
   description: optionalText(2000),
 });
 
+export const certificationSchema = z.object({
+  id: z.string().uuid().optional(),
+  name: z.string().trim().min(1, "Certification name is required").max(160),
+  issuer: optionalText(160),
+  date: optionalText(40),
+});
+
 export const skillSchema = z.object({
   name: z.string().trim().min(1, "Skill is required").max(100),
   category: optionalText(80),
@@ -79,6 +86,7 @@ export const profileSchema = z.object({
   portfolioUrl: z.string().trim().url("Enter a valid URL").optional().or(z.literal("")),
   workExperience: z.array(employmentSchema).max(50).default([]),
   education: z.array(educationSchema).max(30).default([]),
+  certifications: z.array(certificationSchema).max(50).default([]),
   skills: z.array(skillSchema).max(150).default([]),
   languages: z.array(languageSchema).max(30).default([]),
   workAuthorization: workAuthorizationSchema.optional(),
@@ -108,6 +116,7 @@ export const jobPreferencesSchema = z.object({
 export type ProfileInput = z.infer<typeof profileSchema>;
 export type EmploymentInput = z.infer<typeof employmentSchema>;
 export type EducationInput = z.infer<typeof educationSchema>;
+export type CertificationInput = z.infer<typeof certificationSchema>;
 export type SkillInput = z.infer<typeof skillSchema>;
 export type LanguageInput = z.infer<typeof languageSchema>;
 export type WorkAuthorizationInput = z.infer<typeof workAuthorizationSchema>;

@@ -1,6 +1,6 @@
 # JobHunter
 
-JobHunter is a production-grade, multi-user AI-powered job search and application SaaS platform (Phase 2: auth + candidate profile).
+JobHunter is a production-grade, multi-user AI-powered job search and application SaaS platform (Phase 3: CV import + verified career knowledge base).
 
 This repository currently contains:
 
@@ -11,6 +11,10 @@ This repository currently contains:
 - Candidate profile editor with validated TypeScript/Zod schemas and PostgreSQL persistence
 - Job preferences, languages, and work authorisation settings
 - Profile completion indicator and onboarding wizard
+- Private CV upload (PDF/DOCX/TXT) to user-scoped Firebase Storage
+- Genkit/Gemini structured CV extraction with evidence checks and no fabrication
+- Career knowledge base with per-fact review, approval, and profile application
+- CV preview and printable document view
 - Environment variable validation
 - Vitest + Playwright test setup
 - Firebase Emulator configuration
@@ -59,7 +63,9 @@ This repository currently contains:
    - Server-only variables (`FIREBASE_PRIVATE_KEY`, `DATABASE_URL`, `GEMINI_API_KEY`, etc.) must never be exposed to client code.
    - Enable Email/Password sign-in in Firebase Authentication.
    - Set Firebase Authorized Domains for `localhost` and your deployment host.
-   - Set `DATABASE_URL` to a PostgreSQL database for profile persistence.
+   - Set `DATABASE_URL` to a PostgreSQL database for profile and document persistence.
+   - Set `GEMINI_API_KEY` server-side to enable CV extraction; the key is never sent to the browser.
+   - Set `FIREBASE_STORAGE_BUCKET` so original CVs can be stored in Cloud Storage.
 
 ## Run the app
 
@@ -123,7 +129,7 @@ For local Docker/self-managed PostgreSQL without TLS validation:
 DATABASE_URL="postgresql://..." DB_SSL=false npm run db:migrate
 ```
 
-The Phase 2 migration creates tables for users, profiles, preferences, employment records, education records, skills, languages, and audit events.
+The Phase 2 migration creates tables for users, profiles, preferences, employment records, education records, skills, languages, and audit events. The Phase 3 migration adds `documents`, `document_extractions`, `career_facts`, `ai_generation_runs`, and `certifications`. Migrations are idempotent and applied in filename order.
 
 ## SQL Connect / PostgreSQL configuration
 
@@ -136,7 +142,7 @@ Expected server-side variables:
 - `SQL_CONNECT_INSTANCE`
 - `SQL_CONNECT_DATABASE`
 
-## Phase 2 scope (what is implemented)
+## Phase 2 + 3 scope (what is implemented)
 
 - Email/password registration, login, logout, password reset, and email verification
 - Secure HttpOnly session cookie created from a verified Firebase ID token
@@ -149,6 +155,13 @@ Expected server-side variables:
 - Server-side ownership checks on every profile/preferences operation
 - Edit and delete profile data with loading, validation, and error states
 - Automated auth/access-control tests and Playwright route-protection tests
+- CV upload APIs with type, size, magic-byte, and per-user path validation
+- Grounded AI extraction: values without matching source evidence are discarded
+- Individual career facts with description, category, source document, confidence, and verification/confirmation status
+- Fact edit, approve, reject, delete, and apply-to-profile workflows
+- Profile completeness indicator shared by profile and document pages
+- CV preview page with approved facts, missing information, and print/download actions
+- Unit tests using a sample CV fixture (`tests/fixtures/sample-cv.txt`)
 
 ## Deployment targets
 
@@ -166,7 +179,7 @@ client values and server secrets in the Firebase console before the first rollou
 - Secrets: `DATABASE_URL`, `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`,
   `FIREBASE_PRIVATE_KEY`, `GEMINI_API_KEY`
 
-Run the Phase 2 migration against the production PostgreSQL database before
+Run all migrations (Phase 2 and Phase 3) against the production PostgreSQL database before
 going live. To create the backend from the CLI:
 
 ```bash
@@ -177,9 +190,7 @@ No deployment is performed by this repository setup alone.
 
 ## Not implemented yet (by design)
 
-- CV upload/extraction
-- Real AI generation
 - Real job source connectors or submissions
+- Matching and document-generation engines
 - Background workers/schedulers
-
-Remaining module pages are still placeholders.
+- Automated application submission

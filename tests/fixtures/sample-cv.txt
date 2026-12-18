@@ -1,0 +1,30 @@
+Alex Candidate
+alex.candidate@example.com
++46 70 123 45 67
+Stockholm, Sweden
+linkedin.com/in/alexcandidate
+
+PROFESSIONAL SUMMARY
+Backend engineer with five years of experience building reliable services.
+
+EXPERIENCE
+Senior Backend Engineer, Northstar Systems, 2022 - Present, Stockholm
+- Designed payment reconciliation services used by internal finance teams.
+- Improved API response times by 35 percent through query optimisation.
+
+Backend Engineer, Riverbed Software, 2019 - 2022, Remote
+- Maintained customer-facing REST APIs in Node.js.
+
+EDUCATION
+ MSc Computer Science, KTH Royal Institute of Technology, 2019
+
+SKILLS
+ TypeScript, Node.js, PostgreSQL
+AWS, Docker
+
+CERTIFICATIONS
+ AWS Certified Developer, Amazon Web Services, 2023
+
+LANGUAGES
+English - Fluent
+Swedish - Native

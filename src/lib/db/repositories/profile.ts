@@ -66,6 +66,7 @@ function toProfileInput(row: Row): ProfileInput {
     portfolioUrl: asString(row.portfolio_url) ?? undefined,
     workExperience: [],
     education: [],
+    certifications: [],
     skills: [],
     languages: [],
     workAuthorization: asJson(row.work_authorization, undefined),
@@ -164,7 +165,7 @@ export async function getProfile(userId: string): Promise<ProfileRecord> {
   if (!row) throw new AppError("NOT_FOUND", "Profile not found.");
   assertOwnership(row.user_id, userId);
 
-  const [employments, educations, skills, languages] = await Promise.all([
+  const [employments, educations, certifications, skills, languages] = await Promise.all([
     query<Row>(
       `SELECT id, company, title, employment_type, start_date, end_date, is_current,
               location, description, achievements
@@ -179,6 +180,10 @@ export async function getProfile(userId: string): Promise<ProfileRecord> {
     ),
     query<Row>(
       `SELECT id, name, category, level FROM skills WHERE user_id = $1 ORDER BY created_at ASC`,
+      [userId],
+    ),
+    query<Row>(
+      `SELECT id, name, issuer, date FROM certifications WHERE user_id = $1 ORDER BY created_at ASC`,
       [userId],
     ),
     query<Row>(
@@ -213,6 +218,12 @@ export async function getProfile(userId: string): Promise<ProfileRecord> {
       endDate: asString(item.end_date) ?? undefined,
       isCurrent: Boolean(item.is_current),
       description: asString(item.description) ?? undefined,
+    })),
+    certifications: certifications.rows.map((item) => ({
+      id: String(item.id),
+      name: String(item.name),
+      issuer: asString(item.issuer) ?? undefined,
+      date: asString(item.date) ?? undefined,
     })),
     skills: skills.rows.map((item) => ({
       name: String(item.name),
@@ -292,6 +303,14 @@ export async function saveProfile(
           item.isCurrent,
           item.description || null,
         ],
+      );
+    }
+
+    await client.query(`DELETE FROM certifications WHERE user_id = $1`, [userId]);
+    for (const item of input.certifications) {
+      await client.query(
+        `INSERT INTO certifications (user_id, name, issuer, date) VALUES ($1,$2,$3,$4)`,
+        [userId, item.name, item.issuer || null, item.date || null],
       );
     }
 
@@ -411,6 +430,7 @@ export async function clearProfileData(userId: string): Promise<void> {
     );
     await client.query(`DELETE FROM employments WHERE user_id = $1`, [userId]);
     await client.query(`DELETE FROM educations WHERE user_id = $1`, [userId]);
+    await client.query(`DELETE FROM certifications WHERE user_id = $1`, [userId]);
     await client.query(`DELETE FROM skills WHERE user_id = $1`, [userId]);
     await client.query(`DELETE FROM languages WHERE user_id = $1`, [userId]);
 

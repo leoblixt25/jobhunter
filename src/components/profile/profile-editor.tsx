@@ -19,6 +19,7 @@ import {
   profileSchema,
   type EmploymentInput,
   type EducationInput,
+  type CertificationInput,
   type SkillInput,
   type LanguageInput,
   type WorkAuthorizationInput,
@@ -49,6 +50,8 @@ const emptyEducation: EducationInput = {
   description: "",
 };
 
+const emptyCertification: CertificationInput = { name: "", issuer: "", date: "" };
+
 const emptySkill: SkillInput = { name: "", category: "", level: "intermediate" };
 const emptyLanguage: LanguageInput = {
   code: "en",
@@ -75,6 +78,7 @@ export function ProfileEditor({ onSaved }: { onSaved?: () => void }) {
     portfolioUrl: "",
     workExperience: [],
     education: [],
+    certifications: [],
     skills: [],
     languages: [],
     workAuthorization: undefined,
@@ -116,10 +120,9 @@ export function ProfileEditor({ onSaved }: { onSaved?: () => void }) {
     setForm((current) => ({ ...current, ...partial }));
   }
 
-  function setList<K extends "workExperience" | "education" | "skills" | "languages">(
-    key: K,
-    value: ProfilePayload[K],
-  ) {
+  function setList<
+    K extends "workExperience" | "education" | "certifications" | "skills" | "languages",
+  >(key: K, value: ProfilePayload[K]) {
     patch({ [key]: value } as Partial<ProfilePayload>);
   }
 
@@ -548,6 +551,92 @@ export function ProfileEditor({ onSaved }: { onSaved?: () => void }) {
                     Current studies
                   </label>
                 </div>
+              </div>
+            ))
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between">
+          <CardTitle className="text-base">Certifications</CardTitle>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() =>
+              setList("certifications", [
+                ...form.certifications,
+                { ...emptyCertification },
+              ])
+            }
+          >
+            <Plus className="h-4 w-4" /> Add certification
+          </Button>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {form.certifications.length === 0 ? (
+            <p className="text-muted-foreground text-sm">No certifications added yet.</p>
+          ) : (
+            form.certifications.map((item, index) => (
+              <div
+                key={index}
+                className="grid gap-3 sm:grid-cols-[1fr_1fr_140px_auto] sm:items-end"
+              >
+                <Field label="Name" error={fieldErrors[`certifications.${index}.name`]}>
+                  <Input
+                    value={item.name}
+                    onChange={(event) =>
+                      setList(
+                        "certifications",
+                        updateAt(form.certifications, index, {
+                          name: event.target.value,
+                        }),
+                      )
+                    }
+                  />
+                </Field>
+                <Field label="Issuer">
+                  <Input
+                    value={item.issuer ?? ""}
+                    onChange={(event) =>
+                      setList(
+                        "certifications",
+                        updateAt(form.certifications, index, {
+                          issuer: event.target.value,
+                        }),
+                      )
+                    }
+                  />
+                </Field>
+                <Field label="Date">
+                  <Input
+                    value={item.date ?? ""}
+                    placeholder="2023"
+                    onChange={(event) =>
+                      setList(
+                        "certifications",
+                        updateAt(form.certifications, index, {
+                          date: event.target.value,
+                        }),
+                      )
+                    }
+                  />
+                </Field>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label={`Remove certification ${index + 1}`}
+                  onClick={() =>
+                    setList(
+                      "certifications",
+                      form.certifications.filter((_, i) => i !== index),
+                    )
+                  }
+                >
+                  <Trash2 className="h-4 w-4" />
+                </Button>
               </div>
             ))
           )}

@@ -13,6 +13,12 @@ test("unauthenticated users cannot access profile data", async ({ page }) => {
   await expect(page.getByLabel("Password")).toBeVisible();
 });
 
+test("unauthenticated users cannot access CV documents", async ({ page }) => {
+  await page.goto("/documents");
+  await expect(page).toHaveURL(/\/login/);
+  await expect(page.getByLabel("Email")).toBeVisible();
+});
+
 test("registration page validates password requirements", async ({ page }) => {
   await page.goto("/register");
   await expect(page.getByRole("heading", { name: "Create your account" })).toBeVisible();

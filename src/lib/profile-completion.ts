@@ -19,6 +19,7 @@ export function calculateProfileCompletion(
     ["Location", hasText(profile.locationText)],
     ["Work experience", profile.workExperience.length > 0],
     ["Education", profile.education.length > 0],
+    ["Certifications", profile.certifications.length > 0],
     ["Skills", profile.skills.length >= 3],
     ["Languages", profile.languages.length > 0],
     ["Work authorisation", Boolean(profile.workAuthorization)],
