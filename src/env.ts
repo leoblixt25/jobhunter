@@ -25,6 +25,13 @@ const serverSchema = z.object({
   AI_MAX_INPUT_CHARS: z.coerce.number().int().positive().default(200_000),
   AI_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),
 
+  // Job source connectors (server-only)
+  JOB_SOURCE_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
+  JOB_SOURCE_MIN_INTERVAL_MS: z.coerce.number().int().nonnegative().default(1_000),
+  JOB_SOURCE_MAX_RETRIES: z.coerce.number().int().min(0).max(5).default(2),
+  JOB_SOURCE_MAX_EXPIRY_CHECKS: z.coerce.number().int().min(0).max(200).default(25),
+  JOB_SOURCE_MAX_PAGES: z.coerce.number().int().min(1).max(20).default(5),
+
   // App
   APP_URL: z.string().url().optional(),
 });

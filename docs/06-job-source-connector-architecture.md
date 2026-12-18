@@ -198,3 +198,24 @@ For MVP, prioritize connectors that are easiest to authorize and operate:
 - **ATS board connectors** can be added when official API documentation and access are available for the specific tenant/source configuration.
 
 The platform ships with the connector framework and safe defaults; specific third-party connectors are enabled per environment based on verified documentation and credentials.
+
+## 13. Implemented Phase 4 adapters
+
+All adapters implement `JobSourceProvider` (`searchJobs`, `getJobDetails`, `normaliseJob`, `getApplicationUrl`, `checkJobStatus`) and perform read-only, documented requests. They never scrape HTML career pages, bypass CAPTCHAs/2FA, or use undocumented private endpoints.
+
+| Provider | Documented endpoint used | Configuration | Credentials / permissions | Limits |
+|---|---|---|---|---|
+| `greenhouse` | `GET https://boards-api.greenhouse.io/v1/boards/{boardToken}/jobs?content=true` and `/jobs/{id}` | Public board token, optional display employer name | No API key; the board must be publicly readable and the user must be authorised to view it | Per-source interval, request timeout, retry cap, bounded pages |
+| `lever` | `GET https://api.lever.co/v0/postings/{company}?mode=json` and `/{id}` | Public company key, optional display employer name | No API key; postings must be publicly readable and the user must be authorised to view them | Per-source interval, request timeout, retry cap, bounded pages |
+| `manual_feed` | User-supplied `https://` JSON feed URL | Feed URL, optional default employer | No credentials are stored by the adapter; the user confirms they are authorised to read the feed | HTTPS only, redirect-following disabled, same limits as above |
+
+Operational rules:
+
+- Source configuration is stored per user in `job_sources`; secrets are never stored there.
+- Server-side env controls: `JOB_SOURCE_TIMEOUT_MS`, `JOB_SOURCE_MIN_INTERVAL_MS`, `JOB_SOURCE_MAX_RETRIES`, `JOB_SOURCE_MAX_EXPIRY_CHECKS`, and `JOB_SOURCE_MAX_PAGES`.
+- HTTP 429/5xx responses are retried with bounded backoff; `Retry-After` is honoured when numeric.
+- Each search run is recorded in `job_discovery_runs`; one failing source does not fail other sources.
+- Jobs are deduplicated per user by a hash of source ID, source identifier, and canonical application URL.
+- Status checks use `getJobDetails` or the feed itself. A 404/absence marks a job `expired`; explicit closed marks are preserved.
+- Original application URLs remain visible with source attribution; no application is submitted by these adapters.
+

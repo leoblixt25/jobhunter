@@ -1,6 +1,6 @@
 # JobHunter
 
-JobHunter is a production-grade, multi-user AI-powered job search and application SaaS platform (Phase 3: CV import + verified career knowledge base).
+JobHunter is a production-grade, multi-user AI-powered job search and application SaaS platform (Phase 4: authorised job discovery).
 
 This repository currently contains:
 
@@ -15,6 +15,8 @@ This repository currently contains:
 - Genkit/Gemini structured CV extraction with evidence checks and no fabrication
 - Career knowledge base with per-fact review, approval, and profile application
 - CV preview and printable document view
+- Authorised Greenhouse, Lever, and user-configured HTTPS JSON feed job discovery
+- Normalised, deduplicated, filterable, and paginated job storage with expiry checks
 - Environment variable validation
 - Vitest + Playwright test setup
 - Firebase Emulator configuration
@@ -129,7 +131,7 @@ For local Docker/self-managed PostgreSQL without TLS validation:
 DATABASE_URL="postgresql://..." DB_SSL=false npm run db:migrate
 ```
 
-The Phase 2 migration creates tables for users, profiles, preferences, employment records, education records, skills, languages, and audit events. The Phase 3 migration adds `documents`, `document_extractions`, `career_facts`, `ai_generation_runs`, and `certifications`. Migrations are idempotent and applied in filename order.
+The Phase 2 migration creates tables for users, profiles, preferences, employment records, education records, skills, languages, and audit events. The Phase 3 migration adds `documents`, `document_extractions`, `career_facts`, `ai_generation_runs`, and `certifications`. The Phase 4 migration adds `job_sources`, `jobs`, and `job_discovery_runs`. Migrations are idempotent and applied in filename order.
 
 ## SQL Connect / PostgreSQL configuration
 
@@ -142,7 +144,7 @@ Expected server-side variables:
 - `SQL_CONNECT_INSTANCE`
 - `SQL_CONNECT_DATABASE`
 
-## Phase 2 + 3 scope (what is implemented)
+## Phase 2–4 scope (what is implemented)
 
 - Email/password registration, login, logout, password reset, and email verification
 - Secure HttpOnly session cookie created from a verified Firebase ID token
@@ -162,6 +164,10 @@ Expected server-side variables:
 - Profile completeness indicator shared by profile and document pages
 - CV preview page with approved facts, missing information, and print/download actions
 - Unit tests using a sample CV fixture (`tests/fixtures/sample-cv.txt`)
+- Per-user authorised job sources with validated Greenhouse/Lever/feed configuration
+- `JobSourceProvider` adapters with read-only documented endpoints, retries, rate limits, and bounded pagination
+- Normalised job fields, source attribution, dedupe keys, discovery runs, and expiry detection
+- Mocked integration tests for all three Phase 4 providers
 
 ## Deployment targets
 
@@ -179,7 +185,7 @@ client values and server secrets in the Firebase console before the first rollou
 - Secrets: `DATABASE_URL`, `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`,
   `FIREBASE_PRIVATE_KEY`, `GEMINI_API_KEY`
 
-Run all migrations (Phase 2 and Phase 3) against the production PostgreSQL database before
+Run all migrations (Phase 2–4) against the production PostgreSQL database before
 going live. To create the backend from the CLI:
 
 ```bash
@@ -190,7 +196,7 @@ No deployment is performed by this repository setup alone.
 
 ## Not implemented yet (by design)
 
-- Real job source connectors or submissions
+- Application submissions
 - Matching and document-generation engines
 - Background workers/schedulers
 - Automated application submission

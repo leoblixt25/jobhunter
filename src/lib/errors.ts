@@ -5,6 +5,7 @@ export type AppErrorCode =
   | "VALIDATION_ERROR"
   | "PRECONDITION_FAILED"
   | "CONFLICT"
+  | "UPSTREAM_ERROR"
   | "INTERNAL_ERROR";
 
 export class AppError extends Error {
@@ -35,6 +36,8 @@ function statusForCode(code: AppErrorCode): number {
       return 412;
     case "CONFLICT":
       return 409;
+    case "UPSTREAM_ERROR":
+      return 502;
     default:
       return 500;
   }
