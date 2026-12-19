@@ -25,6 +25,12 @@ test("unauthenticated users cannot access document generation", async ({ page })
   await expect(page.getByLabel("Email")).toBeVisible();
 });
 
+test("unauthenticated users cannot access application workspaces", async ({ page }) => {
+  await page.goto("/applications");
+  await expect(page).toHaveURL(/\/login/);
+  await expect(page.getByLabel("Email")).toBeVisible();
+});
+
 test("registration page validates password requirements", async ({ page }) => {
   await page.goto("/register");
   await expect(page.getByRole("heading", { name: "Create your account" })).toBeVisible();

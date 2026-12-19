@@ -1,37 +1,97 @@
 import type { Metadata } from "next";
-import { ClipboardCheck } from "lucide-react";
-import { ModulePlaceholder } from "@/components/common/module-placeholder";
+import Link from "next/link";
+import { ArrowRight, ClipboardCheck } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { EmptyState } from "@/components/common/empty-state";
+import { PageHeader } from "@/components/common/page-header";
+import { listAnswers, listLibrary } from "@/lib/db/repositories/application-answers";
+import { listJobs } from "@/lib/db/repositories/jobs";
+import { currentUserId } from "@/lib/documents/service";
+import { jobSearchFiltersSchema } from "@/lib/jobs/types";
 
 export const metadata: Metadata = { title: "Applications" };
+export const dynamic = "force-dynamic";
 
-export default function ApplicationsPage() {
+export default async function ApplicationsPage() {
+  const userId = await currentUserId();
+  const [jobResult, library] = await Promise.all([
+    listJobs(userId, jobSearchFiltersSchema.parse({ limit: 100 })),
+    listLibrary(userId),
+  ]);
+  const workspaces = await Promise.all(
+    jobResult.jobs.map(async (job) => ({
+      job,
+      answers: await listAnswers(userId, job.id),
+    })),
+  );
+
   return (
-    <ModulePlaceholder
-      title="Applications"
-      description="Prepare tailored application packages, review drafts, and track submissions."
-      icon={ClipboardCheck}
-      plannedFeatures={[
-        {
-          title: "Application workspace",
-          description:
-            "Create a workspace per job with base CV, drafts, notes, and status.",
-        },
-        {
-          title: "AI-assisted drafting",
-          description:
-            "Generate tailored CVs, cover letters, and question answers for review.",
-        },
-        {
-          title: "Human approval gate",
-          description:
-            "Require explicit approval before any submission action is queued.",
-        },
-        {
-          title: "Submission tracking",
-          description:
-            "Track draft, approved, submitted, interview, offer, and rejection states.",
-        },
-      ]}
-    />
+    <div className="mx-auto max-w-5xl space-y-6">
+      <PageHeader
+        title="Applications"
+        description="Prepare grounded answers to application questions. Nothing is submitted from this workspace."
+      />
+
+      <Card>
+        <CardContent className="text-muted-foreground flex items-center gap-2 py-3 text-xs">
+          <ClipboardCheck className="h-3 w-3" aria-hidden="true" />
+          {library.length} approved answers are available for reuse across jobs.
+        </CardContent>
+      </Card>
+
+      {workspaces.length === 0 ? (
+        <EmptyState
+          icon={ClipboardCheck}
+          title="No saved jobs yet"
+          description="Save a job from the Jobs page before preparing application answers."
+        />
+      ) : (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Job workspaces</CardTitle>
+          </CardHeader>
+          <CardContent className="divide-border divide-y">
+            {workspaces.map(({ job, answers }) => {
+              const approved = answers.filter(
+                (answer) => answer.status === "approved",
+              ).length;
+              const pending = answers.filter(
+                (answer) =>
+                  answer.status === "draft" || answer.status === "needs_user_input",
+              ).length;
+              return (
+                <div
+                  key={job.id}
+                  className="flex flex-col gap-3 py-3 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <p className="truncate text-sm font-medium">
+                      {job.title} · {job.employer}
+                    </p>
+                    <p className="text-muted-foreground truncate text-xs">
+                      {job.applicationUrl}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge variant="success">{approved} approved</Badge>
+                    {pending > 0 ? (
+                      <Badge variant="warning">{pending} to review</Badge>
+                    ) : null}
+                    <Link
+                      className="text-primary inline-flex items-center gap-1 text-sm font-medium underline underline-offset-4"
+                      href={`/applications/${job.id}/questions`}
+                    >
+                      Open Q&A workspace
+                      <ArrowRight className="h-3 w-3" />
+                    </Link>
+                  </div>
+                </div>
+              );
+            })}
+          </CardContent>
+        </Card>
+      )}
+    </div>
   );
 }
