@@ -412,6 +412,17 @@ export async function listAllFacts(userId: string): Promise<CareerFactWithSource
   return rows.map(toFact);
 }
 
+export async function listVerifiedFacts(userId: string): Promise<CareerFactWithSource[]> {
+  const { rows } = await query<Row>(
+    `${FACT_SELECT}
+      WHERE f.user_id = $1 AND d.deleted_at IS NULL
+        AND f.verification_status = 'verified' AND f.confirmation_status = 'confirmed'
+      ORDER BY f.created_at DESC`,
+    [userId],
+  );
+  return rows.map(toFact);
+}
+
 export async function countVerifiedFacts(userId: string): Promise<number> {
   const { rows } = await query<Row>(
     `SELECT count(*)::int AS total

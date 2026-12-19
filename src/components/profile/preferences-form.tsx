@@ -26,6 +26,22 @@ const defaultPreferences: JobPreferencesInput = {
   salaryCurrency: null,
   excludedCompanies: [],
   excludedKeywords: [],
+  matching: {
+    recommendedScore: 65,
+    strongScore: 80,
+    weights: {
+      skills: 30,
+      experience: 20,
+      responsibilities: 10,
+      industry: 5,
+      seniority: 5,
+      location: 10,
+      remote: 5,
+      salary: 10,
+      languages: 3,
+      workAuthorization: 2,
+    },
+  },
 };
 
 function csvToArray(value: string): string[] {
@@ -241,6 +257,45 @@ export function PreferencesForm({
                 })
               }
               placeholder="SEK"
+            />
+          </Field>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Matching thresholds</CardTitle>
+        </CardHeader>
+        <CardContent className="grid gap-4 sm:grid-cols-2">
+          <Field label="Recommended from" hint="0–100">
+            <Input
+              type="number"
+              min={0}
+              max={100}
+              value={form.matching?.recommendedScore ?? 65}
+              onChange={(event) =>
+                setForm({
+                  ...form,
+                  matching: {
+                    ...form.matching,
+                    recommendedScore: Number(event.target.value),
+                  },
+                })
+              }
+            />
+          </Field>
+          <Field label="Strong match from" hint="0–100">
+            <Input
+              type="number"
+              min={0}
+              max={100}
+              value={form.matching?.strongScore ?? 80}
+              onChange={(event) =>
+                setForm({
+                  ...form,
+                  matching: { ...form.matching, strongScore: Number(event.target.value) },
+                })
+              }
             />
           </Field>
         </CardContent>

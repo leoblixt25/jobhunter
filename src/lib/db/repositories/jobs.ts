@@ -88,7 +88,7 @@ function toSource(row: Row): JobSourceRecord {
   };
 }
 
-function toJob(row: Row): JobRecord {
+export function toJob(row: Row): JobRecord {
   return {
     id: String(row.id),
     userId: String(row.user_id),

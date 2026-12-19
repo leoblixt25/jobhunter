@@ -3,6 +3,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { query, transaction } from "@/lib/db/client";
 import { AppError } from "@/lib/errors";
+import { matchConfigSchema } from "@/lib/validation/profile";
 import type {
   EmploymentInput,
   JobPreferencesInput,
@@ -93,6 +94,9 @@ function toPreferencesInput(row: Row): JobPreferencesInput {
     salaryCurrency: asString(row.salary_currency),
     excludedCompanies: asJson<string[]>(row.excluded_companies, []),
     excludedKeywords: asJson<string[]>(row.excluded_keywords, []),
+    matching:
+      matchConfigSchema.safeParse(asJson<unknown>(row.matching_config, {})).data ??
+      matchConfigSchema.parse({}),
   };
 }
 
@@ -344,7 +348,7 @@ export async function getPreferences(userId: string): Promise<PreferencesRecord>
   const { rows } = await query<Row>(
     `SELECT id, user_id, desired_titles, desired_locations, remote_mode,
             employment_types, salary_min, salary_max, salary_currency,
-            excluded_companies, excluded_keywords, onboarding_completed_at
+            excluded_companies, excluded_keywords, matching_config, onboarding_completed_at
      FROM user_preferences WHERE user_id = $1`,
     [userId],
   );
@@ -373,12 +377,13 @@ export async function savePreferences(
        remote_mode = $4, employment_types = $5::jsonb,
        salary_min = $6, salary_max = $7, salary_currency = $8,
        excluded_companies = $9::jsonb, excluded_keywords = $10::jsonb,
-       onboarding_completed_at = CASE WHEN $11 THEN now() ELSE onboarding_completed_at END,
+       matching_config = $11::jsonb,
+        onboarding_completed_at = CASE WHEN $12 THEN now() ELSE onboarding_completed_at END,
        updated_at = now()
      WHERE user_id = $1
      RETURNING id, user_id, desired_titles, desired_locations, remote_mode,
                employment_types, salary_min, salary_max, salary_currency,
-               excluded_companies, excluded_keywords, onboarding_completed_at`,
+               excluded_companies, excluded_keywords, matching_config, onboarding_completed_at`,
     [
       userId,
       JSON.stringify(input.desiredTitles),
@@ -390,6 +395,7 @@ export async function savePreferences(
       input.salaryCurrency || null,
       JSON.stringify(input.excludedCompanies),
       JSON.stringify(input.excludedKeywords),
+      JSON.stringify(input.matching ?? matchConfigSchema.parse({})),
       completeOnboarding,
     ],
   );

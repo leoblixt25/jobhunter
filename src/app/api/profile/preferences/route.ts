@@ -58,6 +58,22 @@ export async function DELETE() {
       salaryCurrency: null,
       excludedCompanies: [],
       excludedKeywords: [],
+      matching: {
+        recommendedScore: 65,
+        strongScore: 80,
+        weights: {
+          skills: 30,
+          experience: 20,
+          responsibilities: 10,
+          industry: 5,
+          seniority: 5,
+          location: 10,
+          remote: 5,
+          salary: 10,
+          languages: 3,
+          workAuthorization: 2,
+        },
+      },
     });
     return apiSuccess({ preferences, cleared: true });
   } catch (error) {

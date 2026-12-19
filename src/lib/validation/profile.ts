@@ -92,6 +92,41 @@ export const profileSchema = z.object({
   workAuthorization: workAuthorizationSchema.optional(),
 });
 
+export const matchWeightsSchema = z.object({
+  skills: z.number().min(0).max(100).default(30),
+  experience: z.number().min(0).max(100).default(20),
+  responsibilities: z.number().min(0).max(100).default(10),
+  industry: z.number().min(0).max(100).default(5),
+  seniority: z.number().min(0).max(100).default(5),
+  location: z.number().min(0).max(100).default(10),
+  remote: z.number().min(0).max(100).default(5),
+  salary: z.number().min(0).max(100).default(10),
+  languages: z.number().min(0).max(100).default(3),
+  workAuthorization: z.number().min(0).max(100).default(2),
+});
+
+export const matchConfigSchema = z
+  .object({
+    recommendedScore: z.number().int().min(0).max(100).default(65),
+    strongScore: z.number().int().min(0).max(100).default(80),
+    weights: matchWeightsSchema.default({
+      skills: 30,
+      experience: 20,
+      responsibilities: 10,
+      industry: 5,
+      seniority: 5,
+      location: 10,
+      remote: 5,
+      salary: 10,
+      languages: 3,
+      workAuthorization: 2,
+    }),
+  })
+  .refine((value) => value.strongScore >= value.recommendedScore, {
+    message: "Strong-match threshold must be at least the recommended threshold.",
+    path: ["strongScore"],
+  });
+
 export const jobPreferencesSchema = z.object({
   desiredTitles: z.array(z.string().trim().min(1).max(120)).max(30).default([]),
   desiredLocations: z.array(z.string().trim().min(1).max(120)).max(30).default([]),
@@ -111,6 +146,22 @@ export const jobPreferencesSchema = z.object({
     .nullable(),
   excludedCompanies: z.array(z.string().trim().min(1).max(120)).max(50).default([]),
   excludedKeywords: z.array(z.string().trim().min(1).max(120)).max(50).default([]),
+  matching: matchConfigSchema.default({
+    recommendedScore: 65,
+    strongScore: 80,
+    weights: {
+      skills: 30,
+      experience: 20,
+      responsibilities: 10,
+      industry: 5,
+      seniority: 5,
+      location: 10,
+      remote: 5,
+      salary: 10,
+      languages: 3,
+      workAuthorization: 2,
+    },
+  }),
 });
 
 export type ProfileInput = z.infer<typeof profileSchema>;
@@ -120,4 +171,5 @@ export type CertificationInput = z.infer<typeof certificationSchema>;
 export type SkillInput = z.infer<typeof skillSchema>;
 export type LanguageInput = z.infer<typeof languageSchema>;
 export type WorkAuthorizationInput = z.infer<typeof workAuthorizationSchema>;
+export type MatchConfigInput = z.infer<typeof matchConfigSchema>;
 export type JobPreferencesInput = z.infer<typeof jobPreferencesSchema>;
