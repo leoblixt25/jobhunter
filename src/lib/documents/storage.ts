@@ -76,3 +76,53 @@ export async function deleteOriginalDocument(
   assertUserStoragePath(userId, storagePath);
   await bucket().file(storagePath).delete({ ignoreNotFound: true });
 }
+
+export function buildGeneratedExportPath(
+  userId: string,
+  generationId: string,
+  fileName: string,
+): string {
+  return `${DOCUMENT_PATH_PREFIX}/${userId}/generated/${generationId}/exports/${fileName}`;
+}
+
+export function assertGeneratedExportPath(userId: string, storagePath: string): void {
+  const expectedPrefix = `${DOCUMENT_PATH_PREFIX}/${userId}/generated/`;
+  if (!storagePath.startsWith(expectedPrefix) || storagePath.includes("..")) {
+    throw new AppError("FORBIDDEN", "You do not have access to this generated file.");
+  }
+}
+
+export async function uploadGeneratedExport(input: {
+  userId: string;
+  generationId: string;
+  fileName: string;
+  mimeType: string;
+  bytes: Uint8Array;
+  sha256: string;
+}): Promise<string> {
+  const path = buildGeneratedExportPath(input.userId, input.generationId, input.fileName);
+  const file = bucket().file(path);
+  await file.save(Buffer.from(input.bytes), {
+    contentType: input.mimeType,
+    resumable: false,
+    metadata: {
+      metadata: {
+        uid: input.userId,
+        generationId: input.generationId,
+        sha256: input.sha256,
+      },
+    },
+  });
+  return path;
+}
+
+export async function getGeneratedExportUrl(
+  userId: string,
+  storagePath: string,
+): Promise<string> {
+  assertGeneratedExportPath(userId, storagePath);
+  const [url] = await bucket()
+    .file(storagePath)
+    .getSignedUrl({ action: "read", expires: Date.now() + 5 * 60 * 1000 });
+  return url;
+}

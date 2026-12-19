@@ -22,6 +22,9 @@ const serverSchema = z.object({
   AI_PROVIDER: z.enum(["gemini"]).default("gemini"),
   GEMINI_API_KEY: z.string().min(1).optional(),
   AI_MODEL_EXTRACTION: z.string().min(1).default("gemini-flash-latest"),
+  AI_MODEL_GENERATION: z.string().min(1).default("gemini-flash-latest"),
+  AI_GENERATION_MAX_FACTS: z.coerce.number().int().positive().max(200).default(60),
+  AI_GENERATION_MAX_SELECTED: z.coerce.number().int().positive().max(50).default(20),
   AI_MAX_INPUT_CHARS: z.coerce.number().int().positive().default(200_000),
   AI_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),
 

@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import { FileText } from "lucide-react";
 import { CompletionCard } from "@/components/profile/completion-card";
 import { DocumentList } from "@/components/documents/document-list";
@@ -40,10 +41,16 @@ export default async function DocumentsPage() {
       <CompletionCard score={completion.score} missing={completion.missing} />
       <DocumentUpload />
       <DocumentList documents={documents} />
-      <p className="text-muted-foreground flex items-center gap-2 text-xs">
+      <p className="text-muted-foreground flex flex-wrap items-center gap-2 text-xs">
         <FileText className="h-3 w-3" aria-hidden="true" />
-        Original files are private and user-scoped. No application documents are generated
-        here yet.
+        Original files and generated drafts are private and user-scoped.{" "}
+        <Link
+          className="text-primary font-medium underline underline-offset-4"
+          href="/documents/generate"
+        >
+          Generate a tailored document
+        </Link>{" "}
+        from approved career facts.
       </p>
     </div>
   );
