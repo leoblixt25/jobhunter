@@ -1,11 +1,12 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ArrowRight, ClipboardCheck } from "lucide-react";
+import { ArrowRight, ClipboardCheck, Send } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { EmptyState } from "@/components/common/empty-state";
 import { PageHeader } from "@/components/common/page-header";
 import { listAnswers, listLibrary } from "@/lib/db/repositories/application-answers";
+import { listApplications } from "@/lib/db/repositories/submissions";
 import { listJobs } from "@/lib/db/repositories/jobs";
 import { currentUserId } from "@/lib/documents/service";
 import { jobSearchFiltersSchema } from "@/lib/jobs/types";
@@ -15,14 +16,17 @@ export const dynamic = "force-dynamic";
 
 export default async function ApplicationsPage() {
   const userId = await currentUserId();
-  const [jobResult, library] = await Promise.all([
+  const [jobResult, library, applications] = await Promise.all([
     listJobs(userId, jobSearchFiltersSchema.parse({ limit: 100 })),
     listLibrary(userId),
+    listApplications(userId),
   ]);
+  const applicationByJob = new Map(applications.map((item) => [item.jobId, item]));
   const workspaces = await Promise.all(
     jobResult.jobs.map(async (job) => ({
       job,
       answers: await listAnswers(userId, job.id),
+      application: applicationByJob.get(job.id) ?? null,
     })),
   );
 
@@ -52,7 +56,7 @@ export default async function ApplicationsPage() {
             <CardTitle className="text-base">Job workspaces</CardTitle>
           </CardHeader>
           <CardContent className="divide-border divide-y">
-            {workspaces.map(({ job, answers }) => {
+            {workspaces.map(({ job, answers, application }) => {
               const approved = answers.filter(
                 (answer) => answer.status === "approved",
               ).length;
@@ -74,6 +78,9 @@ export default async function ApplicationsPage() {
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    {application ? (
+                      <Badge variant="outline">{application.status}</Badge>
+                    ) : null}
                     <Badge variant="success">{approved} approved</Badge>
                     {pending > 0 ? (
                       <Badge variant="warning">{pending} to review</Badge>
@@ -84,6 +91,13 @@ export default async function ApplicationsPage() {
                     >
                       Open Q&A workspace
                       <ArrowRight className="h-3 w-3" />
+                    </Link>
+                    <Link
+                      className="text-primary inline-flex items-center gap-1 text-sm font-medium underline underline-offset-4"
+                      href={`/applications/${job.id}/submit`}
+                    >
+                      Submission
+                      <Send className="h-3 w-3" />
                     </Link>
                   </div>
                 </div>

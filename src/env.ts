@@ -38,6 +38,31 @@ const serverSchema = z.object({
   JOB_SOURCE_MAX_EXPIRY_CHECKS: z.coerce.number().int().min(0).max(200).default(25),
   JOB_SOURCE_MAX_PAGES: z.coerce.number().int().min(1).max(20).default(5),
 
+  // Application submission (server-only). No real ATS connector is enabled by default.
+  SUBMISSION_PROVIDER: z.enum(["assisted", "mock"]).default("assisted"),
+  INTERNAL_TASK_TOKEN: z.string().min(1).optional(),
+  SUBMISSION_TIMEOUT_MS: z.coerce.number().int().positive().max(300_000).default(30_000),
+  SUBMISSION_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(5).default(3),
+  SUBMISSION_RETRY_BASE_MS: z.coerce.number().int().positive().max(60_000).default(1_000),
+  SUBMISSION_RETRY_MAX_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(600_000)
+    .default(60_000),
+  SUBMISSION_RATE_LIMIT_PER_USER_PER_HOUR: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(1_000)
+    .default(10),
+  SUBMISSION_RATE_LIMIT_PER_PROVIDER_PER_MINUTE: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(1_000)
+    .default(20),
+
   // App
   APP_URL: z.string().url().optional(),
 });
