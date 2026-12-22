@@ -1,6 +1,9 @@
 import { apiError, apiSuccess } from "@/lib/api-response";
 import { requireVerifiedSessionUser } from "@/lib/auth/session";
-import { ensureProfileRecords, getUserByFirebaseUid } from "@/lib/db/repositories/profile";
+import {
+  ensureProfileRecords,
+  getUserByFirebaseUid,
+} from "@/lib/db/repositories/profile";
 import { AppError } from "@/lib/errors";
 import {
   getSubmissionSettingsForUser,

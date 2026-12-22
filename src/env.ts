@@ -63,6 +63,31 @@ const serverSchema = z.object({
     .max(1_000)
     .default(20),
 
+  // Recurring automation. Disabled by default; cloud schedulers call the authenticated dispatcher.
+  AUTOMATION_ENABLED: z.enum(["true", "false"]).default("false"),
+  AUTOMATION_MAX_RUNS_PER_DISPATCH: z.coerce.number().int().min(1).max(50).default(10),
+  AUTOMATION_MAX_TASKS_PER_DISPATCH: z.coerce.number().int().min(1).max(200).default(50),
+  AUTOMATION_MAX_JOBS_PER_RUN: z.coerce.number().int().min(1).max(200).default(25),
+  AUTOMATION_MAX_DRAFTS_PER_RUN: z.coerce.number().int().min(0).max(50).default(5),
+  AUTOMATION_TASK_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(5).default(3),
+  AUTOMATION_RETRY_BASE_MS: z.coerce.number().int().positive().max(60_000).default(1_000),
+  AUTOMATION_RETRY_MAX_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(600_000)
+    .default(60_000),
+  AUTOMATION_LOCK_TTL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(3_600_000)
+    .default(300_000),
+
+  // Privacy and retention (server-only)
+  DATA_RETENTION_DAYS: z.coerce.number().int().min(30).max(3650).default(365),
+  AI_RAW_DATA_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(30),
+
   // App
   APP_URL: z.string().url().optional(),
 });
