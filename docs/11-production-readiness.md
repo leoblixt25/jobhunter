@@ -13,7 +13,7 @@ This is the Phase 10 operational readiness checklist for JobHunter. It complemen
 | Phases 1–10 local verification | **PASS** | `format`, `format:check`, `lint`, `typecheck`, `npm test` (98 tests / 19 files), `build`, E2E (7 passed) at `32264f6`. See [13-final-test-report.md](./13-final-test-report.md). |
 | Real `DATABASE_URL` migration run | **BLOCKED** | No migration has been executed against a real target PostgreSQL database. |
 | Valid `GEMINI_API_KEY` | **BLOCKED** | No valid production key has been confirmed. |
-| Firebase App Hosting backend/secrets | **BLOCKED** | Blaze billing is required; backend and secret setup are not complete. |
+| Vercel Hobby runtime + secrets (Firebase Spark) | **BLOCKED** | Spark cannot run App Hosting/Functions/Cloud Run; Vercel project, env vars, and Firebase authorized domain are not configured. |
 | Real authorized submission connector | **BLOCKED** | No real authorized ATS/provider submission connector is configured; default is assisted mode only. |
 | Deployment | **NOT PERFORMED** | No dev/staging/prod rollout has been executed by this work. |
 
@@ -142,7 +142,7 @@ Production release requires all blockers below to be closed and evidence attache
 
 1. Real `DATABASE_URL` migration run completed and recorded.
 2. Valid `GEMINI_API_KEY` confirmed server-side; AI smoke test passed.
-3. Blaze enabled; App Hosting backend and all dev/staging/prod secrets configured.
+3. Vercel Hobby project deployed with all public/server secrets set, and the deployed domain added to Firebase Auth authorized domains (Firebase stays on Spark).
 4. Real authorized submission connector configured if `authorized_api` mode is enabled; otherwise keep assisted mode only.
 5. Deployment performed through the documented pipeline and post-deploy smoke tests passed.
 
