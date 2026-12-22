@@ -4,7 +4,9 @@ import { cookies } from "next/headers";
 import { AppError } from "@/lib/errors";
 import { getFirebaseAdmin } from "@/lib/firebase/server";
 
-export const SESSION_COOKIE = "jh_session";
+import { SESSION_COOKIE } from "./session-cookie";
+
+export { SESSION_COOKIE };
 
 export type SessionUser = {
   uid: string;

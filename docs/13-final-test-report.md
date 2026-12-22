@@ -57,7 +57,7 @@ These are automated unit/mocked-integration/local-E2E checks. Live database, sto
 |---|---|---|
 | No real `DATABASE_URL` migration run | **BLOCKED** | Migration script requires a real PostgreSQL connection; schema application is unproven. |
 | No valid `GEMINI_API_KEY` confirmed | **BLOCKED** | AI extraction/generation cannot be smoke-tested with a real provider. |
-| Vercel Hobby runtime + secrets not configured (Firebase Spark) | **BLOCKED** | Spark cannot run the Next.js server; no Vercel deployment, env vars, or Firebase authorized domain for the deployed URL. |
+| Cloudflare Workers (Free) runtime + secrets not configured (Firebase Spark) | **BLOCKED** | Spark cannot run the Next.js server; no Cloudflare deployment, PostgreSQL, env vars, or Firebase authorized domain for the deployed URL. |
 | No real authorized submission connector configured | **BLOCKED** | `authorized_api` mode must remain unavailable; only assisted mode is safe. |
 | No deployment performed | **BLOCKED** | No staging/prod smoke, rollback, or monitoring evidence exists. |
 | Full account export and deletion workflow | NOT VERIFIED | User-scoped export, queued deletion requests, and internal-only processor are implemented; live data lifecycle drill has not been run. |

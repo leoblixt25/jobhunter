@@ -6,19 +6,19 @@ This Phase 10 runbook defines the intended GitHub → Firebase App Hosting relea
 
 **Status: NO DEPLOYMENT HAS BEEN PERFORMED.** The current repository contains CI checks and App Hosting defaults, not a completed production rollout.
 
-**Chosen hosting path (Spark-safe):** keep Firebase `jobhunter-583de` on the free **Spark** plan for Google Auth and Firebase Storage, and host the Next.js server on **Vercel Hobby (free)**. Firebase App Hosting, Cloud Functions, Cloud Run, and Google Cloud Scheduler all require Blaze and are therefore **not used** on this path (see Section 3.1).
+**Chosen hosting path (Spark-safe):** keep Firebase `jobhunter-583de` on the free **Spark** plan for Google Auth and Firebase Storage, and host the Next.js server on **Cloudflare Workers (Free)** using `@opennextjs/cloudflare`. Firebase App Hosting, Cloud Functions, Cloud Run, and Google Cloud Scheduler all require Blaze and are therefore **not used** on this path (see Section 3.1).
 
 ## 2. Known blockers before any rollout
 
 | Blocker | Impact | Required action |
 |---|---|---|
-| No real `DATABASE_URL` migration run | Schema correctness and connectivity unverified | Run `DATABASE_URL=... npm run db:migrate` against each target DB; record output. |
+| No real `DATABASE_URL` migration run | Schema correctness and connectivity unverified | Run `DATABASE_URL=... npm run db:migrate` against each target PostgreSQL DB (e.g. Neon/Supabase free TLS); record output. |
 | No valid `GEMINI_API_KEY` confirmed | AI extraction/generation cannot be production-smoke-tested | Add env-specific server secret; run a grounded AI smoke test. |
-| Vercel project/env vars not configured | No live server runtime for Next.js API routes | Import `leoblixt25/jobhunter` in Vercel and set the variables in Section 3.1. |
-| Firebase Auth authorized domains not updated for Vercel | Google sign-in popup fails on the Vercel domain | Add the Vercel domain in Firebase Console → Authentication → Settings → Authorized domains. |
+| Cloudflare account/env vars not configured | No live Worker runtime for Next.js API routes | Connect `leoblixt25/jobhunter` to Cloudflare Workers CI and set vars/secrets in Section 3.1. |
+| Firebase Auth authorized domains not updated for Cloudflare | Google sign-in popup fails on the Workers domain | Add `<worker>.workers.dev` / custom domain in Firebase Console → Authentication → Settings → Authorized domains. |
 | No real authorized submission connector configured | `authorized_api` submissions must stay disabled | Keep `SUBMISSION_PROVIDER=assisted`, or add a documented connector with credentials before enabling. Never use `mock` in production. |
-| No deployment performed | No live smoke, monitoring, or rollback evidence | Execute the Vercel rollout after gates are closed. |
-| Blaze-only services unavailable on Spark | App Hosting, Cloud Scheduler/Tasks, Functions, Cloud Run cannot be used | Keep `AUTOMATION_ENABLED=false` and use manual/internal automation triggers only, or upgrade to Blaze if scheduled cloud automation is required. |
+| No deployment performed | No live smoke, monitoring, or rollback evidence | Execute the Cloudflare Workers rollout after gates are closed. |
+| Blaze-only services unavailable on Spark | App Hosting, Cloud Scheduler/Tasks, Functions, Cloud Run cannot be used | Keep `AUTOMATION_ENABLED=false`; a Cloudflare Cron Trigger calling `/api/automation/dispatch` with `INTERNAL_TASK_TOKEN` can be added later. |
 
 ## 3. Environment model
 
@@ -35,21 +35,21 @@ Rules:
 - Never copy production data into dev/staging; use synthetic or anonymized fixtures.
 - Never share service accounts, DB credentials, AI keys, or connector credentials across environments.
 - Public `NEXT_PUBLIC_*` values are not secrets, but still must match the selected Firebase project.
-- `apphosting.yaml` contains App Hosting defaults for `jobhunter-583de`; it is **not used** on the Spark + Vercel path.
+- `apphosting.yaml` contains App Hosting defaults for `jobhunter-583de`; it is **not used** on the Spark + Cloudflare Workers path.
 
-### 3.1 Spark + Vercel deployment (chosen path)
+### 3.1 Spark + Cloudflare Workers deployment (chosen path)
 
-Firebase Hosting at `https://jobhunter-583de.web.app` serves static files only and cannot run this Next.js server app. On the Spark plan, deploy the server to Vercel Hobby while keeping Firebase Auth (Google) and Firebase Storage on `jobhunter-583de`:
+Firebase Hosting at `https://jobhunter-583de.web.app` serves static files only and cannot run this Next.js server app. On the Spark plan, deploy the server to **Cloudflare Workers (Free)** via `@opennextjs/cloudflare` (`wrangler.jsonc`, `open-next.config.ts`, `npm run cf:deploy`), while keeping Firebase Auth (Google) and Firebase Storage on `jobhunter-583de`:
 
-1. Import `https://github.com/leoblixt25/jobhunter` in Vercel (branch `main`, framework Next.js; no `vercel.json` required).
-2. Set Vercel **public** environment variables:
-   `NEXT_PUBLIC_APP_NAME`, `NEXT_PUBLIC_APP_URL` and `APP_URL` (the Vercel URL), `NEXT_PUBLIC_FIREBASE_API_KEY`, `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`, `NEXT_PUBLIC_FIREBASE_PROJECT_ID`, `NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET`, `NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID`, `NEXT_PUBLIC_FIREBASE_APP_ID`, `NEXT_PUBLIC_USE_FIREBASE_EMULATORS=false`.
-3. Set Vercel **secret** environment variables (server-only):
+1. Connect `https://github.com/leoblixt25/jobhunter` (`main`) to Cloudflare Workers CI (builds on Linux, avoiding the Windows symlink limitation of OpenNext). Alternatively run `npm run cf:deploy` from WSL/Linux after `wrangler login`.
+2. Set Cloudflare **public variables** (plain text):
+   `NEXT_PUBLIC_APP_NAME`, `NEXT_PUBLIC_APP_URL` and `APP_URL` (the Workers URL), `NEXT_PUBLIC_FIREBASE_API_KEY`, `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`, `NEXT_PUBLIC_FIREBASE_PROJECT_ID`, `NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET`, `NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID`, `NEXT_PUBLIC_FIREBASE_APP_ID`, `NEXT_PUBLIC_USE_FIREBASE_EMULATORS=false`.
+3. Set Cloudflare **secrets** (encrypted, server-only):
    `DATABASE_URL`, `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`, `GEMINI_API_KEY`, and `INTERNAL_TASK_TOKEN` if internal endpoints are used.
-4. In Firebase Console → Authentication → Settings → **Authorized domains**, add the Vercel domain so Google sign-in works on the deployed URL.
-5. Run migrations against the target PostgreSQL database: `DATABASE_URL="<db-url>" npm run db:migrate`.
-6. Deploy from `main` (`vercel --prod` or GitHub integration) and run the Section 7.5 smoke checklist against the Vercel URL.
-7. `firebase deploy` on Spark only pushes `storage.rules`/`firestore.rules`; it does **not** deploy the app. Keep `AUTOMATION_ENABLED=false` until a Blaze-based scheduler is available.
+4. In Firebase Console → Authentication → Settings → **Authorized domains**, add `<worker>.workers.dev` (or your custom domain) so Google sign-in works on the deployed URL.
+5. Run migrations against the target PostgreSQL database: `DATABASE_URL="<db-url>" npm run db:migrate`. Use a PostgreSQL host reachable over TLS from Workers (e.g. Neon/Supabase free tier); `src/lib/db/client.ts` uses a single-use `pg` pool in the Workers runtime because sockets cannot be reused across requests.
+6. Deploy from `main` (`npm run cf:deploy` or Cloudflare GitHub CI) and run the Section 7.5 smoke checklist against the Workers URL.
+7. `firebase deploy` on Spark only pushes `storage.rules`/`firestore.rules`; it does **not** deploy the app. Keep `AUTOMATION_ENABLED=false` until a scheduler is configured.
 
 ## 4. CI/CD state
 
@@ -144,7 +144,7 @@ Record the applied/skipped migration filenames and output in the deployment log.
 ### 7.4 Production rollout
 
 1. Obtain written manual approval.
-2. Trigger the production Vercel rollout from `main`.
+2. Trigger the production Cloudflare Workers rollout from `main`.
 3. Monitor rollout health; stop and roll back on Section 8 triggers.
 4. Run post-deploy smoke checks.
 5. Watch error rates, task backlog, connector failures, and spend for the agreed monitoring window.
@@ -170,7 +170,7 @@ Roll back if any of the following occur after rollout: elevated 5xx/401/403 anom
 ### 8.2 Steps
 
 1. Pause schedulers/workers or disable the affected feature flag/connector immediately.
-2. Roll the Vercel deployment back to the last healthy deployment, or redeploy the last known-good commit.
+2. Roll the Cloudflare Worker back to the last healthy deployment (`wrangler deployments list` / `wrangler rollback`), or redeploy the last known-good commit.
 3. For schema issues, prefer a forward-fix migration; avoid destructive down-migrations in production.
 4. If data corruption is confirmed, stop writes, restore the last verified backup into an isolated environment, and plan a controlled recovery (Section 9).
 5. Revoke/rotate any credential involved in the incident.
