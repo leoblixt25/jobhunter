@@ -2,9 +2,11 @@
 
 import {
   createUserWithEmailAndPassword,
+  GoogleAuthProvider,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
+  signInWithPopup,
   signOut,
   updateProfile,
 } from "firebase/auth";
@@ -32,6 +34,13 @@ export async function registerWithEmail(input: {
 export async function loginWithEmail(input: { email: string; password: string }) {
   const { auth } = getFirebaseClient();
   return signInWithEmailAndPassword(auth, input.email.trim(), input.password);
+}
+
+export async function loginWithGoogle() {
+  const { auth } = getFirebaseClient();
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+  return signInWithPopup(auth, provider);
 }
 
 export async function sendPasswordReset(email: string) {
