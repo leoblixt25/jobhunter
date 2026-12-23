@@ -39,9 +39,13 @@ Rules:
 
 ### 3.1 Spark + Cloudflare Workers deployment (chosen path)
 
-Firebase Hosting at `https://jobhunter-583de.web.app` serves static files only and cannot run this Next.js server app. On the Spark plan, deploy the server to **Cloudflare Workers (Free)** via `@opennextjs/cloudflare` (`wrangler.jsonc`, `open-next.config.ts`, `npm run cf:deploy`), while keeping Firebase Auth (Google) and Firebase Storage on `jobhunter-583de`:
+Firebase Hosting at `https://jobhunter-583de.web.app` serves static files only and cannot run this Next.js server app. On the Spark plan, deploy the server to **Cloudflare Workers (Free)** via `@opennextjs/cloudflare` (`wrangler.jsonc`, `open-next.config.ts`), while keeping Firebase Auth (Google) and Firebase Storage on `jobhunter-583de`:
 
-1. Connect `https://github.com/leoblixt25/jobhunter` (`main`) to Cloudflare Workers CI (builds on Linux, avoiding the Windows symlink limitation of OpenNext). Alternatively run `npm run cf:deploy` from WSL/Linux after `wrangler login`.
+- **Build command:** `npx @opennextjs/cloudflare build` (`npm run cf:build`)
+- **Deploy command:** `npx @opennextjs/cloudflare deploy` (`npm run cf:deploy` runs build then deploy)
+- Do **not** use `next build` or `npx wrangler deploy` as the standalone Workers deployment commands.
+
+1. Connect `https://github.com/leoblixt25/jobhunter` (`main`) to Cloudflare Workers CI with the build command above (builds on Linux, avoiding the Windows symlink limitation of OpenNext). Alternatively run `npm run cf:deploy` from WSL/Linux after `wrangler login`.
 2. Set Cloudflare **public variables** (plain text):
    `NEXT_PUBLIC_APP_NAME`, `NEXT_PUBLIC_APP_URL` and `APP_URL` (the Workers URL), `NEXT_PUBLIC_FIREBASE_API_KEY`, `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`, `NEXT_PUBLIC_FIREBASE_PROJECT_ID`, `NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET`, `NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID`, `NEXT_PUBLIC_FIREBASE_APP_ID`, `NEXT_PUBLIC_USE_FIREBASE_EMULATORS=false`.
 3. Set Cloudflare **secrets** (encrypted, server-only):
@@ -49,7 +53,8 @@ Firebase Hosting at `https://jobhunter-583de.web.app` serves static files only a
 4. In Firebase Console → Authentication → Settings → **Authorized domains**, add `<worker>.workers.dev` (or your custom domain) so Google sign-in works on the deployed URL.
 5. Run migrations against the target PostgreSQL database: `DATABASE_URL="<db-url>" npm run db:migrate`. Use a PostgreSQL host reachable over TLS from Workers (e.g. Neon/Supabase free tier); `src/lib/db/client.ts` uses a single-use `pg` pool in the Workers runtime because sockets cannot be reused across requests.
 6. Deploy from `main` (`npm run cf:deploy` or Cloudflare GitHub CI) and run the Section 7.5 smoke checklist against the Workers URL.
-7. `firebase deploy` on Spark only pushes `storage.rules`/`firestore.rules`; it does **not** deploy the app. Keep `AUTOMATION_ENABLED=false` until a scheduler is configured.
+7. In Firebase Console → Storage, provision the default bucket `jobhunter-583de.firebasestorage.app` if it does not exist, and deploy user-scoped production `storage.rules` before enabling uploads/downloads. Keep `firestore.rules` deny-all: **Cloud Firestore is not used by this application** — PostgreSQL (`DATABASE_URL`, migrations `001`–`009`) is the system of record; Firebase provides Auth and Storage only.
+8. `firebase deploy` on Spark only pushes `storage.rules`/`firestore.rules`; it does **not** deploy the app. Keep `AUTOMATION_ENABLED=false` until a scheduler is configured.
 
 ## 4. CI/CD state
 
