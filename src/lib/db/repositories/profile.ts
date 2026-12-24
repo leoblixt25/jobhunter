@@ -1,7 +1,18 @@
 import "server-only";
 
-import { randomUUID } from "node:crypto";
-import { query, transaction } from "@/lib/db/client";
+import {
+  appendAuditEvent,
+  getGlobalRow,
+  getRow,
+  listRows,
+  newId,
+  nowIso,
+  patchGlobalRow,
+  saveGlobalRow,
+  saveRow,
+  withTransaction,
+  type Row,
+} from "@/lib/db/firestore";
 import { AppError } from "@/lib/errors";
 import { matchConfigSchema } from "@/lib/validation/profile";
 import type {
@@ -11,8 +22,6 @@ import type {
   ProfileInput,
   SkillInput,
 } from "@/lib/validation/profile";
-
-type Row = Record<string, unknown>;
 
 export type UserRecord = {
   id: string;
@@ -54,6 +63,16 @@ function assertOwnership(rowUserId: unknown, userId: string): void {
   if (asString(rowUserId) !== userId) {
     throw new AppError("FORBIDDEN", "You do not have access to this resource.");
   }
+}
+
+function toUserRecord(row: Row): UserRecord {
+  return {
+    id: String(row.id),
+    firebaseUid: String(row.firebase_uid ?? row.id),
+    email: String(row.email),
+    displayName: asString(row.display_name),
+    photoUrl: asString(row.photo_url),
+  };
 }
 
 function toProfileInput(row: Row): ProfileInput {
@@ -106,94 +125,63 @@ export async function upsertUser(input: {
   displayName: string | null;
   photoUrl: string | null;
 }): Promise<UserRecord> {
-  const { rows } = await query<Row>(
-    `INSERT INTO users (firebase_uid, email, display_name, photo_url)
-     VALUES ($1, $2, $3, $4)
-     ON CONFLICT (firebase_uid) DO UPDATE
-       SET email = EXCLUDED.email,
-           display_name = EXCLUDED.display_name,
-           photo_url = EXCLUDED.photo_url,
-           updated_at = now()
-     RETURNING id, firebase_uid, email, display_name, photo_url`,
-    [input.firebaseUid, input.email, input.displayName, input.photoUrl],
-  );
-
-  const row = rows[0];
-  return {
-    id: String(row.id),
-    firebaseUid: String(row.firebase_uid),
-    email: String(row.email),
-    displayName: asString(row.display_name),
-    photoUrl: asString(row.photo_url),
-  };
+  const existing = await getGlobalRow("users", input.firebaseUid);
+  const row = await saveGlobalRow("users", input.firebaseUid, {
+    ...(existing ?? {}),
+    firebase_uid: input.firebaseUid,
+    email: input.email.toLowerCase(),
+    display_name: input.displayName,
+    photo_url: input.photoUrl,
+    status: existing?.status ?? "active",
+    deleted_at: existing?.deleted_at ?? null,
+  });
+  return toUserRecord(row);
 }
 
 export async function ensureProfileRecords(userId: string): Promise<void> {
-  await query(
-    `INSERT INTO profiles (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING`,
-    [userId],
-  );
-  await query(
-    `INSERT INTO user_preferences (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING`,
-    [userId],
-  );
+  if (!(await getRow(userId, "profile", userId))) {
+    await saveRow(userId, "profile", userId, {
+      user_id: userId,
+      completeness_score: 0,
+    });
+  }
+  if (!(await getRow(userId, "preferences", userId))) {
+    await saveRow(userId, "preferences", userId, {
+      user_id: userId,
+      desired_titles: [],
+      desired_locations: [],
+      remote_mode: "any",
+      employment_types: [],
+      salary_min: null,
+      salary_max: null,
+      salary_currency: null,
+      excluded_companies: [],
+      excluded_keywords: [],
+      matching_config: matchConfigSchema.parse({}),
+      onboarding_completed_at: null,
+    });
+  }
 }
 
 export async function getUserByFirebaseUid(
   firebaseUid: string,
 ): Promise<UserRecord | null> {
-  const { rows } = await query<Row>(
-    `SELECT id, firebase_uid, email, display_name, photo_url
-     FROM users WHERE firebase_uid = $1 AND deleted_at IS NULL`,
-    [firebaseUid],
-  );
-  if (!rows[0]) return null;
-  const row = rows[0];
-  return {
-    id: String(row.id),
-    firebaseUid: String(row.firebase_uid),
-    email: String(row.email),
-    displayName: asString(row.display_name),
-    photoUrl: asString(row.photo_url),
-  };
+  const row = await getGlobalRow("users", firebaseUid);
+  if (!row || row.deleted_at || row.status === "deleted") return null;
+  return toUserRecord(row);
 }
 
 export async function getProfile(userId: string): Promise<ProfileRecord> {
-  const { rows } = await query<Row>(
-    `SELECT id, user_id, headline, summary, phone, location_text, country_code,
-            linkedin_url, portfolio_url, work_authorization, completeness_score
-     FROM profiles WHERE user_id = $1`,
-    [userId],
-  );
-  const row = rows[0];
+  const row = await getRow(userId, "profile", userId);
   if (!row) throw new AppError("NOT_FOUND", "Profile not found.");
   assertOwnership(row.user_id, userId);
 
   const [employments, educations, certifications, skills, languages] = await Promise.all([
-    query<Row>(
-      `SELECT id, company, title, employment_type, start_date, end_date, is_current,
-              location, description, achievements
-       FROM employments WHERE user_id = $1 ORDER BY created_at ASC`,
-      [userId],
-    ),
-    query<Row>(
-      `SELECT id, institution, degree, field_of_study, start_date, end_date,
-              is_current, description
-       FROM educations WHERE user_id = $1 ORDER BY created_at ASC`,
-      [userId],
-    ),
-    query<Row>(
-      `SELECT id, name, category, level FROM skills WHERE user_id = $1 ORDER BY created_at ASC`,
-      [userId],
-    ),
-    query<Row>(
-      `SELECT id, name, issuer, date FROM certifications WHERE user_id = $1 ORDER BY created_at ASC`,
-      [userId],
-    ),
-    query<Row>(
-      `SELECT id, code, name, proficiency FROM languages WHERE user_id = $1 ORDER BY created_at ASC`,
-      [userId],
-    ),
+    listRows(userId, "employments", { orderBy: "created_at" }),
+    listRows(userId, "educations", { orderBy: "created_at" }),
+    listRows(userId, "certifications", { orderBy: "created_at" }),
+    listRows(userId, "skills", { orderBy: "created_at" }),
+    listRows(userId, "languages", { orderBy: "created_at" }),
   ]);
 
   return {
@@ -201,7 +189,7 @@ export async function getProfile(userId: string): Promise<ProfileRecord> {
     id: String(row.id),
     userId,
     completenessScore: Number(row.completeness_score ?? 0),
-    workExperience: employments.rows.map((item) => ({
+    workExperience: employments.map((item) => ({
       id: String(item.id),
       company: String(item.company),
       title: String(item.title),
@@ -213,7 +201,7 @@ export async function getProfile(userId: string): Promise<ProfileRecord> {
       description: asString(item.description) ?? undefined,
       achievements: asJson<string[]>(item.achievements, []),
     })),
-    education: educations.rows.map((item) => ({
+    education: educations.map((item) => ({
       id: String(item.id),
       institution: String(item.institution),
       degree: String(item.degree),
@@ -223,18 +211,18 @@ export async function getProfile(userId: string): Promise<ProfileRecord> {
       isCurrent: Boolean(item.is_current),
       description: asString(item.description) ?? undefined,
     })),
-    certifications: certifications.rows.map((item) => ({
+    certifications: certifications.map((item) => ({
       id: String(item.id),
       name: String(item.name),
       issuer: asString(item.issuer) ?? undefined,
       date: asString(item.date) ?? undefined,
     })),
-    skills: skills.rows.map((item) => ({
+    skills: skills.map((item) => ({
       name: String(item.name),
       category: asString(item.category) ?? undefined,
       level: asString(item.level) as SkillInput["level"],
     })),
-    languages: languages.rows.map((item) => ({
+    languages: languages.map((item) => ({
       code: String(item.code),
       name: String(item.name),
       proficiency: String(item.proficiency) as LanguageInput["proficiency"],
@@ -247,112 +235,99 @@ export async function saveProfile(
   input: ProfileInput,
   completenessScore: number,
 ): Promise<ProfileRecord> {
-  await transaction(async (client) => {
-    const profileResult = await client.query<Row>(
-      `UPDATE profiles SET
-         headline = $2, summary = $3, phone = $4, location_text = $5,
-         country_code = $6, linkedin_url = $7, portfolio_url = $8,
-         work_authorization = $9::jsonb, completeness_score = $10, updated_at = now()
-       WHERE user_id = $1
-       RETURNING id, user_id`,
-      [
-        userId,
-        input.headline || null,
-        input.summary || null,
-        input.phone || null,
-        input.locationText || null,
-        input.countryCode || null,
-        input.linkedinUrl || null,
-        input.portfolioUrl || null,
-        JSON.stringify(input.workAuthorization ?? null),
-        completenessScore,
-      ],
-    );
-    assertOwnership(profileResult.rows[0]?.user_id, userId);
+  await withTransaction(async (tx) => {
+    const profile = await tx.get(userId, "profile", userId);
+    assertOwnership(profile?.user_id, userId);
 
-    await client.query(`DELETE FROM employments WHERE user_id = $1`, [userId]);
+    tx.set(userId, "profile", userId, {
+      ...(profile ?? {}),
+      user_id: userId,
+      headline: input.headline || null,
+      summary: input.summary || null,
+      phone: input.phone || null,
+      location_text: input.locationText || null,
+      country_code: input.countryCode || null,
+      linkedin_url: input.linkedinUrl || null,
+      portfolio_url: input.portfolioUrl || null,
+      work_authorization: input.workAuthorization ?? null,
+      completeness_score: completenessScore,
+    });
+
+    for (const collection of [
+      "employments",
+      "educations",
+      "certifications",
+      "skills",
+      "languages",
+    ] as const) {
+      for (const existing of await tx.list(userId, collection)) {
+        tx.delete(userId, collection, String(existing.id));
+      }
+    }
+
     for (const item of input.workExperience) {
-      await client.query(
-        `INSERT INTO employments
-           (user_id, company, title, employment_type, start_date, end_date, is_current, location, description, achievements)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)`,
-        [
-          userId,
-          item.company,
-          item.title,
-          item.employmentType ?? null,
-          item.startDate || null,
-          item.endDate || null,
-          item.isCurrent,
-          item.location || null,
-          item.description || null,
-          JSON.stringify(item.achievements),
-        ],
-      );
+      tx.set(userId, "employments", newId(), {
+        user_id: userId,
+        company: item.company,
+        title: item.title,
+        employment_type: item.employmentType ?? null,
+        start_date: item.startDate || null,
+        end_date: item.endDate || null,
+        is_current: item.isCurrent,
+        location: item.location || null,
+        description: item.description || null,
+        achievements: item.achievements,
+      });
     }
 
-    await client.query(`DELETE FROM educations WHERE user_id = $1`, [userId]);
     for (const item of input.education) {
-      await client.query(
-        `INSERT INTO educations
-           (user_id, institution, degree, field_of_study, start_date, end_date, is_current, description)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [
-          userId,
-          item.institution,
-          item.degree,
-          item.fieldOfStudy || null,
-          item.startDate || null,
-          item.endDate || null,
-          item.isCurrent,
-          item.description || null,
-        ],
-      );
+      tx.set(userId, "educations", newId(), {
+        user_id: userId,
+        institution: item.institution,
+        degree: item.degree,
+        field_of_study: item.fieldOfStudy || null,
+        start_date: item.startDate || null,
+        end_date: item.endDate || null,
+        is_current: item.isCurrent,
+        description: item.description || null,
+      });
     }
 
-    await client.query(`DELETE FROM certifications WHERE user_id = $1`, [userId]);
     for (const item of input.certifications) {
-      await client.query(
-        `INSERT INTO certifications (user_id, name, issuer, date) VALUES ($1,$2,$3,$4)`,
-        [userId, item.name, item.issuer || null, item.date || null],
-      );
+      tx.set(userId, "certifications", newId(), {
+        user_id: userId,
+        name: item.name,
+        issuer: item.issuer || null,
+        date: item.date || null,
+      });
     }
 
-    await client.query(`DELETE FROM skills WHERE user_id = $1`, [userId]);
     for (const item of input.skills) {
-      await client.query(
-        `INSERT INTO skills (user_id, name, category, level) VALUES ($1,$2,$3,$4)`,
-        [userId, item.name, item.category || null, item.level ?? null],
-      );
+      tx.set(userId, "skills", newId(), {
+        user_id: userId,
+        name: item.name,
+        category: item.category || null,
+        level: item.level ?? null,
+      });
     }
 
-    await client.query(`DELETE FROM languages WHERE user_id = $1`, [userId]);
     for (const item of input.languages) {
-      await client.query(
-        `INSERT INTO languages (user_id, code, name, proficiency) VALUES ($1,$2,$3,$4)`,
-        [userId, item.code.toUpperCase(), item.name, item.proficiency],
-      );
+      tx.set(userId, "languages", newId(), {
+        user_id: userId,
+        code: item.code.toUpperCase(),
+        name: item.name,
+        proficiency: item.proficiency,
+      });
     }
 
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, payload)
-       VALUES ($1, 'profile.updated', 'profile', $2::jsonb)`,
-      [userId, JSON.stringify({ completenessScore })],
-    );
+    tx.logAudit(userId, "profile.updated", "profile", { completenessScore });
   });
 
   return getProfile(userId);
 }
 
 export async function getPreferences(userId: string): Promise<PreferencesRecord> {
-  const { rows } = await query<Row>(
-    `SELECT id, user_id, desired_titles, desired_locations, remote_mode,
-            employment_types, salary_min, salary_max, salary_currency,
-            excluded_companies, excluded_keywords, matching_config, onboarding_completed_at
-     FROM user_preferences WHERE user_id = $1`,
-    [userId],
-  );
-  const row = rows[0];
+  const row = await getRow(userId, "preferences", userId);
   if (!row) throw new AppError("NOT_FOUND", "Preferences not found.");
   assertOwnership(row.user_id, userId);
 
@@ -371,42 +346,31 @@ export async function savePreferences(
   input: JobPreferencesInput,
   completeOnboarding = false,
 ): Promise<PreferencesRecord> {
-  const { rows } = await query<Row>(
-    `UPDATE user_preferences SET
-       desired_titles = $2::jsonb, desired_locations = $3::jsonb,
-       remote_mode = $4, employment_types = $5::jsonb,
-       salary_min = $6, salary_max = $7, salary_currency = $8,
-       excluded_companies = $9::jsonb, excluded_keywords = $10::jsonb,
-       matching_config = $11::jsonb,
-        onboarding_completed_at = CASE WHEN $12 THEN now() ELSE onboarding_completed_at END,
-       updated_at = now()
-     WHERE user_id = $1
-     RETURNING id, user_id, desired_titles, desired_locations, remote_mode,
-               employment_types, salary_min, salary_max, salary_currency,
-               excluded_companies, excluded_keywords, matching_config, onboarding_completed_at`,
-    [
-      userId,
-      JSON.stringify(input.desiredTitles),
-      JSON.stringify(input.desiredLocations),
-      input.remoteMode,
-      JSON.stringify(input.employmentTypes),
-      input.salaryMin ?? null,
-      input.salaryMax ?? null,
-      input.salaryCurrency || null,
-      JSON.stringify(input.excludedCompanies),
-      JSON.stringify(input.excludedKeywords),
-      JSON.stringify(input.matching ?? matchConfigSchema.parse({})),
-      completeOnboarding,
-    ],
-  );
-  const row = rows[0];
-  assertOwnership(row?.user_id, userId);
+  const existing = await getRow(userId, "preferences", userId);
+  assertOwnership(existing?.user_id, userId);
 
-  await query(
-    `INSERT INTO audit_events (user_id, event_type, entity_type, payload)
-     VALUES ($1, 'preferences.updated', 'user_preferences', $2::jsonb)`,
-    [userId, JSON.stringify({ completeOnboarding })],
-  );
+  const row = await saveRow(userId, "preferences", userId, {
+    ...(existing ?? {}),
+    user_id: userId,
+    desired_titles: input.desiredTitles,
+    desired_locations: input.desiredLocations,
+    remote_mode: input.remoteMode,
+    employment_types: input.employmentTypes,
+    salary_min: input.salaryMin ?? null,
+    salary_max: input.salaryMax ?? null,
+    salary_currency: input.salaryCurrency || null,
+    excluded_companies: input.excludedCompanies,
+    excluded_keywords: input.excludedKeywords,
+    matching_config: input.matching ?? matchConfigSchema.parse({}),
+    onboarding_completed_at:
+      completeOnboarding || existing?.onboarding_completed_at
+        ? String(existing?.onboarding_completed_at ?? nowIso())
+        : null,
+  });
+
+  await appendAuditEvent(userId, "preferences.updated", "user_preferences", {
+    completeOnboarding,
+  });
 
   return {
     ...toPreferencesInput(row),
@@ -419,43 +383,43 @@ export async function savePreferences(
 }
 
 export async function clearProfileData(userId: string): Promise<void> {
-  await transaction(async (client) => {
-    const profile = await client.query<Row>(
-      `SELECT user_id FROM profiles WHERE user_id = $1`,
-      [userId],
-    );
-    assertOwnership(profile.rows[0]?.user_id, userId);
+  await withTransaction(async (tx) => {
+    const profile = await tx.get(userId, "profile", userId);
+    assertOwnership(profile?.user_id, userId);
 
-    await client.query(
-      `UPDATE profiles SET headline = NULL, summary = NULL, phone = NULL,
-         location_text = NULL, country_code = NULL, linkedin_url = NULL,
-         portfolio_url = NULL, work_authorization = NULL,
-         completeness_score = 0, updated_at = now()
-       WHERE user_id = $1`,
-      [userId],
-    );
-    await client.query(`DELETE FROM employments WHERE user_id = $1`, [userId]);
-    await client.query(`DELETE FROM educations WHERE user_id = $1`, [userId]);
-    await client.query(`DELETE FROM certifications WHERE user_id = $1`, [userId]);
-    await client.query(`DELETE FROM skills WHERE user_id = $1`, [userId]);
-    await client.query(`DELETE FROM languages WHERE user_id = $1`, [userId]);
+    tx.set(userId, "profile", userId, {
+      ...(profile ?? {}),
+      user_id: userId,
+      headline: null,
+      summary: null,
+      phone: null,
+      location_text: null,
+      country_code: null,
+      linkedin_url: null,
+      portfolio_url: null,
+      work_authorization: null,
+      completeness_score: 0,
+    });
 
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type)
-       VALUES ($1, 'profile.cleared', 'profile')`,
-      [userId],
-    );
+    for (const collection of [
+      "employments",
+      "educations",
+      "certifications",
+      "skills",
+      "languages",
+    ] as const) {
+      for (const existing of await tx.list(userId, collection)) {
+        tx.delete(userId, collection, String(existing.id));
+      }
+    }
+
+    tx.logAudit(userId, "profile.cleared", "profile");
   });
 }
 
 export async function markAccountDeleted(firebaseUid: string): Promise<void> {
-  await query(
-    `UPDATE users SET status = 'deleted', deleted_at = now(), updated_at = now()
-     WHERE firebase_uid = $1`,
-    [firebaseUid],
-  );
-}
-
-export function newId(): string {
-  return randomUUID();
+  await patchGlobalRow("users", firebaseUid, {
+    status: "deleted",
+    deleted_at: nowIso(),
+  });
 }

@@ -2,6 +2,8 @@
 
 This folder contains the initial product and architecture documents for JobHunter, a production-grade, multi-user AI-powered job search and application SaaS platform.
 
+> **Implementation addendum:** Docs 01–10 record the original PostgreSQL/App Hosting design. The shipped app uses **Cloud Firestore** (via Firebase Admin) as the system of record, **Firebase Auth + Storage**, and **Cloudflare Workers (Free)** via `@opennextjs/cloudflare` while keeping Firebase on Spark. The logical collection layout mirrors `src/lib/db/migrations/001`–`009`; see [12-deployment-runbook.md](./12-deployment-runbook.md), [11-production-readiness.md](./11-production-readiness.md), and [13-final-test-report.md](./13-final-test-report.md) for current state.
+
 ## Documents
 
 1. [Product Requirements Document](./01-product-requirements-document.md)

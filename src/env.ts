@@ -13,7 +13,8 @@ const serverSchema = z.object({
   FIREBASE_PRIVATE_KEY: z.string().min(1).optional(),
   FIREBASE_STORAGE_BUCKET: z.string().min(1).optional(),
 
-  // PostgreSQL / Firebase SQL Connect
+  // Legacy PostgreSQL settings (retained for historical migration scripts only;
+  // the application's system of record is Cloud Firestore via Admin credentials).
   DATABASE_URL: z.string().min(1).optional(),
   SQL_CONNECT_INSTANCE: z.string().min(1).optional(),
   SQL_CONNECT_DATABASE: z.string().min(1).optional(),

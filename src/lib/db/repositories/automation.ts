@@ -1,7 +1,16 @@
-import "server-only";
+﻿import "server-only";
 
-import { randomUUID } from "node:crypto";
-import { query, transaction } from "@/lib/db/client";
+import {
+  deterministicId,
+  getRow,
+  listRows,
+  newId,
+  nowIso,
+  patchRow,
+  saveRow,
+  withTransaction,
+  type Row,
+} from "@/lib/db/firestore";
 import { AppError } from "@/lib/errors";
 import type { AutomationTaskStatus } from "@/lib/automation/state-machine";
 import type { JobSearchFilters } from "@/lib/jobs/types";
@@ -16,8 +25,6 @@ import type {
   SavedSearchInput,
   UpdateScheduleInput,
 } from "@/lib/validation/automation";
-
-type Row = Record<string, unknown>;
 
 export type SavedSearchRecord = {
   id: string;
@@ -67,17 +74,23 @@ function toSavedSearch(row: Row): SavedSearchRecord {
   };
 }
 
-function toSchedule(row: Row): ScheduleView {
+function toSchedule(row: Row, savedSearchName?: string): ScheduleView {
   return {
     id: String(row.id),
     userId: String(row.user_id),
     savedSearchId: String(row.saved_search_id),
-    savedSearchName: String(row.saved_search_name ?? "Saved search"),
+    savedSearchName: savedSearchName ?? String(row.saved_search_name ?? "Saved search"),
     name: String(row.name),
     cadence: String(row.cadence) as ScheduleView["cadence"],
     timeOfDay: String(row.time_of_day),
-    dayOfWeek: row.day_of_week === null ? null : Number(row.day_of_week),
-    dayOfMonth: row.day_of_month === null ? null : Number(row.day_of_month),
+    dayOfWeek:
+      row.day_of_week === null || row.day_of_week === undefined
+        ? null
+        : Number(row.day_of_week),
+    dayOfMonth:
+      row.day_of_month === null || row.day_of_month === undefined
+        ? null
+        : Number(row.day_of_month),
     timezone: String(row.timezone),
     paused: Boolean(row.paused),
     matchThreshold: Number(row.match_threshold),
@@ -127,16 +140,30 @@ function toTask(row: Row): AutomationTaskView {
   };
 }
 
+async function attachSavedSearchName(userId: string, row: Row): Promise<ScheduleView> {
+  const saved = await getRow(userId, "savedSearches", String(row.saved_search_id));
+  return toSchedule(row, saved ? String(saved.name) : "Saved search");
+}
+
+async function attachSavedSearchNames(
+  userId: string,
+  rows: Row[],
+): Promise<ScheduleView[]> {
+  const names = new Map<string, string>();
+  const needed = [...new Set(rows.map((row) => String(row.saved_search_id)))];
+  await Promise.all(
+    needed.map(async (id) => {
+      const saved = await getRow(userId, "savedSearches", id);
+      names.set(id, saved ? String(saved.name) : "Saved search");
+    }),
+  );
+  return rows.map((row) => toSchedule(row, names.get(String(row.saved_search_id))));
+}
+
 export async function getAutomationPreferences(
   userId: string,
 ): Promise<AutomationPreferencesInput> {
-  const { rows } = await query<Row>(
-    `SELECT automation_enabled, automation_timezone, automation_max_jobs_per_run,
-            automation_max_drafts_per_run
-     FROM user_preferences WHERE user_id = $1`,
-    [userId],
-  );
-  const row = rows[0];
+  const row = await getRow(userId, "preferences", userId);
   if (!row) throw new AppError("NOT_FOUND", "User preferences not found.");
   return {
     enabled: Boolean(row.automation_enabled),
@@ -150,15 +177,15 @@ export async function updateAutomationPreferences(
   userId: string,
   input: AutomationPreferencesInput,
 ): Promise<AutomationPreferencesInput> {
-  const { rowCount } = await query(
-    `UPDATE user_preferences
-     SET automation_enabled = $2, automation_timezone = $3,
-         automation_max_jobs_per_run = $4, automation_max_drafts_per_run = $5,
-         updated_at = now()
-     WHERE user_id = $1`,
-    [userId, input.enabled, input.timezone, input.maxJobsPerRun, input.maxDraftsPerRun],
-  );
-  if (!rowCount) throw new AppError("NOT_FOUND", "User preferences not found.");
+  const existing = await getRow(userId, "preferences", userId);
+  if (!existing) throw new AppError("NOT_FOUND", "User preferences not found.");
+  await saveRow(userId, "preferences", userId, {
+    ...existing,
+    automation_enabled: input.enabled,
+    automation_timezone: input.timezone,
+    automation_max_jobs_per_run: input.maxJobsPerRun,
+    automation_max_drafts_per_run: input.maxDraftsPerRun,
+  });
   return input;
 }
 
@@ -166,25 +193,22 @@ export async function createSavedSearch(
   userId: string,
   input: SavedSearchInput,
 ): Promise<SavedSearchRecord> {
-  const { rows } = await query<Row>(
-    `INSERT INTO saved_searches (user_id, name, filters, source_ids, enabled)
-     VALUES ($1,$2,$3::jsonb,$4::jsonb,$5) RETURNING *`,
-    [
-      userId,
-      input.name,
-      JSON.stringify(input.filters),
-      JSON.stringify(input.sourceIds),
-      input.enabled,
-    ],
-  );
-  return toSavedSearch(rows[0]);
+  const id = newId();
+  const row = await saveRow(userId, "savedSearches", id, {
+    user_id: userId,
+    name: input.name,
+    filters: input.filters,
+    source_ids: input.sourceIds,
+    enabled: input.enabled,
+  });
+  return toSavedSearch(row);
 }
 
 export async function listSavedSearches(userId: string): Promise<SavedSearchRecord[]> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM saved_searches WHERE user_id = $1 ORDER BY created_at DESC`,
-    [userId],
-  );
+  const rows = await listRows(userId, "savedSearches", {
+    orderBy: "created_at",
+    direction: "desc",
+  });
   return rows.map(toSavedSearch);
 }
 
@@ -192,12 +216,11 @@ export async function getSavedSearch(
   userId: string,
   savedSearchId: string,
 ): Promise<SavedSearchRecord> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM saved_searches WHERE id = $1 AND user_id = $2`,
-    [savedSearchId, userId],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Saved search not found.");
-  return toSavedSearch(rows[0]);
+  const row = await getRow(userId, "savedSearches", savedSearchId);
+  if (!row || asString(row.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Saved search not found.");
+  }
+  return toSavedSearch(row);
 }
 
 export async function createSchedule(input: {
@@ -214,73 +237,76 @@ export async function createSchedule(input: {
   submissionMode: string;
   nextRunAt: Date;
 }): Promise<ScheduleView> {
-  const { rows } = await query<Row>(
-    `INSERT INTO search_schedules (
-       user_id, saved_search_id, name, cadence, time_of_day, day_of_week, day_of_month,
-       timezone, match_threshold, auto_prepare, submission_mode, next_run_at
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *,
-       (SELECT name FROM saved_searches WHERE id = $2) AS saved_search_name`,
-    [
-      input.userId,
-      input.savedSearchId,
-      input.name,
-      input.cadence,
-      input.timeOfDay,
-      input.dayOfWeek,
-      input.dayOfMonth,
-      input.timezone,
-      input.matchThreshold,
-      input.autoPrepare,
-      input.submissionMode,
-      input.nextRunAt,
-    ],
-  );
-  return toSchedule(rows[0]);
-}
-
-function scheduleSelect(): string {
-  return `SELECT s.*, ss.name AS saved_search_name
-          FROM search_schedules s
-          JOIN saved_searches ss ON ss.id = s.saved_search_id`;
+  const saved = await getSavedSearch(input.userId, input.savedSearchId);
+  const id = newId();
+  const row = await saveRow(input.userId, "searchSchedules", id, {
+    user_id: input.userId,
+    saved_search_id: input.savedSearchId,
+    name: input.name,
+    cadence: input.cadence,
+    time_of_day: input.timeOfDay,
+    day_of_week: input.dayOfWeek,
+    day_of_month: input.dayOfMonth,
+    timezone: input.timezone,
+    paused: false,
+    match_threshold: input.matchThreshold,
+    auto_prepare: input.autoPrepare,
+    submission_mode: input.submissionMode,
+    next_run_at: input.nextRunAt.toISOString(),
+    last_run_at: null,
+    last_error: null,
+  });
+  return toSchedule(row, saved.name);
 }
 
 export async function listSchedules(userId: string): Promise<ScheduleView[]> {
-  const { rows } = await query<Row>(
-    `${scheduleSelect()} WHERE s.user_id = $1 ORDER BY s.created_at DESC`,
-    [userId],
-  );
-  return rows.map(toSchedule);
+  const rows = await listRows(userId, "searchSchedules", {
+    orderBy: "created_at",
+    direction: "desc",
+  });
+  return attachSavedSearchNames(userId, rows);
 }
 
 export async function getSchedule(
   userId: string,
   scheduleId: string,
 ): Promise<ScheduleView> {
-  const { rows } = await query<Row>(
-    `${scheduleSelect()} WHERE s.id = $1 AND s.user_id = $2`,
-    [scheduleId, userId],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Schedule not found.");
-  return toSchedule(rows[0]);
+  const row = await getRow(userId, "searchSchedules", scheduleId);
+  if (!row || asString(row.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Schedule not found.");
+  }
+  return attachSavedSearchName(userId, row);
 }
 
 export async function listDueSchedules(limit: number): Promise<ScheduleView[]> {
-  const { rows } = await query<Row>(
-    `${scheduleSelect()} WHERE s.paused = false AND s.next_run_at <= now()
-     ORDER BY s.next_run_at ASC LIMIT $1`,
-    [limit],
+  // Collection-group query over user-owned searchSchedules (REST runQuery on Workers).
+  const { getFirestoreDb } = await import("@/lib/db/firestore");
+  const db = getFirestoreDb();
+  const snapshot = await db.collectionGroup("searchSchedules").get();
+  const now = Date.now();
+  const due = snapshot.docs
+    .map((doc) => ({ id: doc.id, ...(doc.data() as Row) }) as Row)
+    .filter((row) => !row.paused && asDate(row.next_run_at).getTime() <= now)
+    .sort((a, b) => asDate(a.next_run_at).getTime() - asDate(b.next_run_at).getTime())
+    .slice(0, limit);
+  return Promise.all(
+    due.map(async (row) => {
+      const userId = String(row.user_id);
+      const saved = await getRow(userId, "savedSearches", String(row.saved_search_id));
+      return toSchedule(row, saved ? String(saved.name) : "Saved search");
+    }),
   );
-  return rows.map(toSchedule);
 }
-
 export async function updateSchedule(
   userId: string,
   scheduleId: string,
   input: UpdateScheduleInput,
 ): Promise<ScheduleView> {
-  const values: unknown[] = [userId, scheduleId];
-  const param = (value: unknown): string => `$${values.push(value)}`;
-  const sets: string[] = ["updated_at = now()"];
+  const existing = await getRow(userId, "searchSchedules", scheduleId);
+  if (!existing || asString(existing.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Schedule not found.");
+  }
+  const patch: Row = {};
   const columns: Record<keyof UpdateScheduleInput, string> = {
     name: "name",
     cadence: "cadence",
@@ -295,16 +321,10 @@ export async function updateSchedule(
   };
   for (const [key, column] of Object.entries(columns)) {
     const value = (input as Record<string, unknown>)[key];
-    if (value !== undefined) sets.push(`${column} = ${param(value)}`);
+    if (value !== undefined) patch[column] = value;
   }
-  const { rows } = await query<Row>(
-    `UPDATE search_schedules SET ${sets.join(", ")}
-     WHERE user_id = $1 AND id = $2 RETURNING *`,
-    values,
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Schedule not found.");
-  const saved = await getSavedSearch(userId, String(rows[0].saved_search_id));
-  return toSchedule({ ...rows[0], saved_search_name: saved.name });
+  const row = (await patchRow(userId, "searchSchedules", scheduleId, patch)) ?? existing;
+  return attachSavedSearchName(userId, row);
 }
 
 export async function setSchedulePaused(
@@ -320,22 +340,25 @@ export async function setScheduleNextRunAt(
   scheduleId: string,
   nextRunAt: Date,
 ): Promise<ScheduleView> {
-  const { rows } = await query<Row>(
-    `UPDATE search_schedules SET next_run_at = $3, updated_at = now()
-     WHERE user_id = $1 AND id = $2 RETURNING *`,
-    [userId, scheduleId, nextRunAt],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Schedule not found.");
-  const saved = await getSavedSearch(userId, String(rows[0].saved_search_id));
-  return toSchedule({ ...rows[0], saved_search_name: saved.name });
+  const existing = await getRow(userId, "searchSchedules", scheduleId);
+  if (!existing || asString(existing.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Schedule not found.");
+  }
+  const row =
+    (await patchRow(userId, "searchSchedules", scheduleId, {
+      next_run_at: nextRunAt.toISOString(),
+    })) ?? existing;
+  return attachSavedSearchName(userId, row);
 }
 
 export async function deleteSchedule(userId: string, scheduleId: string): Promise<void> {
-  const { rowCount } = await query(
-    `DELETE FROM search_schedules WHERE id = $1 AND user_id = $2`,
-    [scheduleId, userId],
-  );
-  if (!rowCount) throw new AppError("NOT_FOUND", "Schedule not found.");
+  const existing = await getRow(userId, "searchSchedules", scheduleId);
+  if (!existing || asString(existing.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Schedule not found.");
+  }
+  await (
+    await import("@/lib/db/firestore")
+  ).removeRow(userId, "searchSchedules", scheduleId);
 }
 
 export async function updateScheduleAfterRun(
@@ -343,12 +366,19 @@ export async function updateScheduleAfterRun(
   nextRunAt: Date,
   error: string | null,
 ): Promise<void> {
-  await query(
-    `UPDATE search_schedules
-     SET last_run_at = now(), next_run_at = $2, last_error = $3, updated_at = now()
-     WHERE id = $1`,
-    [scheduleId, nextRunAt, error],
-  );
+  // scheduleId is globally unique in our model but we need userId; caller context is internal.
+  // Find owner via collection group.
+  const { getFirestoreDb } = await import("@/lib/db/firestore");
+  const db = getFirestoreDb();
+  const snapshot = await db.collectionGroup("searchSchedules").get();
+  const doc = snapshot.docs.find((d) => d.id === scheduleId);
+  if (!doc) return;
+  const userId = String((doc.data() as Row).user_id);
+  await patchRow(userId, "searchSchedules", scheduleId, {
+    last_run_at: nowIso(),
+    next_run_at: nextRunAt.toISOString(),
+    last_error: error,
+  });
 }
 
 export type NewAutomationTask = {
@@ -367,67 +397,91 @@ export async function createRunWithTasks(input: {
   scheduledFor: Date | null;
   tasks: NewAutomationTask[];
 }): Promise<{ run: AutomationRunView; created: boolean }> {
-  return transaction(async (client) => {
-    const inserted = await client.query<Row>(
-      `INSERT INTO automation_runs (id, user_id, schedule_id, trigger_type, idempotency_key, scheduled_for)
-       VALUES ($1,$2,$3,$4,$5,$6)
-       ON CONFLICT (idempotency_key) DO NOTHING RETURNING *`,
-      [
-        input.id ?? randomUUID(),
-        input.userId,
-        input.scheduleId,
-        input.triggerType,
-        input.idempotencyKey,
-        input.scheduledFor,
-      ],
-    );
-    const runRow = inserted.rows[0];
-    if (!runRow) {
-      const existing = await client.query<Row>(
-        `SELECT * FROM automation_runs WHERE idempotency_key = $1`,
-        [input.idempotencyKey],
-      );
-      if (!existing.rows[0]) throw new AppError("INTERNAL_ERROR", "Run lookup failed.");
-      return { run: toRun(existing.rows[0]), created: false };
+  const runId = input.id ?? newId();
+  return withTransaction(async (tx) => {
+    // READS FIRST (Firestore requires all reads before writes)
+    const existingRun = await tx.get(input.userId, "automationRuns", runId);
+    // Check idempotency by key: list runs and find matching key (no direct index; runs are per-user so small)
+    const existingByKey =
+      existingRun?.idempotency_key === input.idempotencyKey
+        ? existingRun
+        : ((await tx.list(input.userId, "automationRuns")).find(
+            (r) => r.idempotency_key === input.idempotencyKey,
+          ) ?? null);
+
+    const existingTasks = new Map<string, Row | null>();
+    for (const task of input.tasks) {
+      const taskId = deterministicId("automation-task", task.idempotencyKey);
+      existingTasks.set(taskId, await tx.get(input.userId, "automationTasks", taskId));
     }
 
-    for (const task of input.tasks) {
-      await client.query(
-        `INSERT INTO automation_tasks
-           (user_id, run_id, schedule_id, task_type, idempotency_key, payload, max_attempts)
-         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
-         ON CONFLICT (idempotency_key) DO NOTHING`,
-        [
-          input.userId,
-          runRow.id,
-          input.scheduleId,
-          task.taskType,
-          task.idempotencyKey,
-          JSON.stringify(task.payload),
-          task.maxAttempts,
-        ],
-      );
+    // WRITES
+    if (existingByKey) {
+      return { run: toRun(existingByKey), created: false };
     }
-    await client.query(
-      `INSERT INTO automation_events (user_id, run_id, event_type, metadata)
-       VALUES ($1,$2,$3,$4::jsonb)`,
-      [
-        input.userId,
-        runRow.id,
-        "automation.run_created",
-        JSON.stringify({ triggerType: input.triggerType, tasks: input.tasks.length }),
-      ],
-    );
-    return { run: toRun(runRow), created: true };
+
+    const runData: Row = {
+      user_id: input.userId,
+      schedule_id: input.scheduleId,
+      trigger_type: input.triggerType,
+      idempotency_key: input.idempotencyKey,
+      status: "queued",
+      scheduled_for: input.scheduledFor ? input.scheduledFor.toISOString() : null,
+      started_at: null,
+      finished_at: null,
+      stats: {},
+      error_code: null,
+      error_message: null,
+    };
+    tx.set(input.userId, "automationRuns", runId, runData);
+
+    for (const task of input.tasks) {
+      const taskId = deterministicId("automation-task", task.idempotencyKey);
+      if (existingTasks.get(taskId)) continue;
+      tx.set(input.userId, "automationTasks", taskId, {
+        user_id: input.userId,
+        run_id: runId,
+        schedule_id: input.scheduleId,
+        task_type: task.taskType,
+        idempotency_key: task.idempotencyKey,
+        status: "queued",
+        payload: task.payload,
+        result: {},
+        attempt_count: 0,
+        max_attempts: task.maxAttempts,
+        available_at: nowIso(),
+        locked_at: null,
+        lock_owner: null,
+        last_error_code: null,
+        last_error_message: null,
+        completed_at: null,
+      });
+    }
+
+    tx.logAudit(input.userId, "automation.run_created", "automation_run", {
+      triggerType: input.triggerType,
+      tasks: input.tasks.length,
+      runId,
+    });
+
+    return { run: toRun({ ...runData, id: runId, created_at: nowIso() }), created: true };
   });
 }
 
 export async function startRun(runId: string): Promise<void> {
-  await query(
-    `UPDATE automation_runs SET status = 'running', started_at = now()
-     WHERE id = $1 AND status = 'queued'`,
-    [runId],
-  );
+  // runId is known; we need userId. Use collection group lookup.
+  const { getFirestoreDb } = await import("@/lib/db/firestore");
+  const db = getFirestoreDb();
+  const snapshot = await db.collectionGroup("automationRuns").get();
+  const doc = snapshot.docs.find((d) => d.id === runId);
+  if (!doc) return;
+  const row = { id: doc.id, ...(doc.data() as Row) } as Row;
+  if (row.status !== "queued") return;
+  const userId = String(row.user_id);
+  await patchRow(userId, "automationRuns", runId, {
+    status: "running",
+    started_at: nowIso(),
+  });
 }
 
 export async function finishRun(input: {
@@ -437,46 +491,39 @@ export async function finishRun(input: {
   errorCode?: string | null;
   errorMessage?: string | null;
 }): Promise<void> {
-  await query(
-    `UPDATE automation_runs
-     SET status = $2, stats = $3::jsonb, error_code = $4, error_message = $5,
-         finished_at = now()
-     WHERE id = $1`,
-    [
-      input.runId,
-      input.status,
-      JSON.stringify(input.stats),
-      input.errorCode ?? null,
-      input.errorMessage ?? null,
-    ],
-  );
+  const { getFirestoreDb } = await import("@/lib/db/firestore");
+  const db = getFirestoreDb();
+  const snapshot = await db.collectionGroup("automationRuns").get();
+  const doc = snapshot.docs.find((d) => d.id === input.runId);
+  if (!doc) return;
+  const userId = String((doc.data() as Row).user_id);
+  await patchRow(userId, "automationRuns", input.runId, {
+    status: input.status,
+    stats: input.stats,
+    error_code: input.errorCode ?? null,
+    error_message: input.errorMessage ?? null,
+    finished_at: nowIso(),
+  });
 }
 
 export async function getRun(userId: string, runId: string): Promise<AutomationRunView> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM automation_runs WHERE id = $1 AND user_id = $2`,
-    [runId, userId],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Automation run not found.");
-  return toRun(rows[0]);
+  const row = await getRow(userId, "automationRuns", runId);
+  if (!row || asString(row.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Automation run not found.");
+  }
+  return toRun(row);
 }
 
 export async function listRuns(
   userId: string,
   options: { scheduleId?: string; limit?: number } = {},
 ): Promise<AutomationRunView[]> {
-  const values: unknown[] = [userId];
-  const conditions = ["user_id = $1"];
-  if (options.scheduleId) {
-    values.push(options.scheduleId);
-    conditions.push(`schedule_id = $${values.length}`);
-  }
-  values.push(Math.min(Math.max(options.limit ?? 50, 1), 200));
-  const { rows } = await query<Row>(
-    `SELECT * FROM automation_runs WHERE ${conditions.join(" AND ")}
-     ORDER BY created_at DESC LIMIT $${values.length}`,
-    values,
-  );
+  const rows = await listRows(userId, "automationRuns", {
+    where: options.scheduleId ? { schedule_id: options.scheduleId } : undefined,
+    orderBy: "created_at",
+    direction: "desc",
+    limit: Math.min(Math.max(options.limit ?? 50, 1), 200),
+  });
   return rows.map(toRun);
 }
 
@@ -484,18 +531,12 @@ export async function listTasks(
   userId: string,
   options: { runId?: string; limit?: number } = {},
 ): Promise<AutomationTaskView[]> {
-  const values: unknown[] = [userId];
-  const conditions = ["user_id = $1"];
-  if (options.runId) {
-    values.push(options.runId);
-    conditions.push(`run_id = $${values.length}`);
-  }
-  values.push(Math.min(Math.max(options.limit ?? 100, 1), 500));
-  const { rows } = await query<Row>(
-    `SELECT * FROM automation_tasks WHERE ${conditions.join(" AND ")}
-     ORDER BY created_at DESC LIMIT $${values.length}`,
-    values,
-  );
+  const rows = await listRows(userId, "automationTasks", {
+    where: options.runId ? { run_id: options.runId } : undefined,
+    orderBy: "created_at",
+    direction: "desc",
+    limit: Math.min(Math.max(options.limit ?? 100, 1), 500),
+  });
   return rows.map(toTask);
 }
 
@@ -503,54 +544,73 @@ export async function getTaskResult(
   runId: string,
   taskType: AutomationTaskType,
 ): Promise<Record<string, unknown>> {
-  const { rows } = await query<Row>(
-    `SELECT result FROM automation_tasks
-     WHERE run_id = $1 AND task_type = $2 AND status = 'succeeded'
-     ORDER BY completed_at DESC LIMIT 1`,
-    [runId, taskType],
-  );
-  return asJson<Record<string, unknown>>(rows[0]?.result, {});
+  // Need userId; locate via collection group.
+  const { getFirestoreDb } = await import("@/lib/db/firestore");
+  const db = getFirestoreDb();
+  const snapshot = await db.collectionGroup("automationTasks").get();
+  const matches = snapshot.docs
+    .map((d) => ({ id: d.id, ...(d.data() as Row) }) as Row)
+    .filter(
+      (r) => r.run_id === runId && r.task_type === taskType && r.status === "succeeded",
+    )
+    .sort((a, b) => {
+      const left = a.completed_at ? asDate(a.completed_at).getTime() : 0;
+      const right = b.completed_at ? asDate(b.completed_at).getTime() : 0;
+      return right - left;
+    });
+  return asJson<Record<string, unknown>>(matches[0]?.result, {});
+}
+function taskLockKey(taskId: string): string {
+  return deterministicId("automation-task-lock", taskId);
+}
+
+function scheduleLockKey(scheduleId: string): string {
+  return deterministicId("automation-schedule-lock", scheduleId);
+}
+
+function isLockExpired(lock: Row | null, nowMs: number): boolean {
+  if (!lock) return true;
+  const expiresAt = lock.expires_at ? new Date(String(lock.expires_at)).getTime() : 0;
+  return expiresAt <= nowMs;
 }
 
 export async function releaseStaleLocks(staleAfterMs: number): Promise<void> {
-  await transaction(async (client) => {
-    const stale = await client.query<Row>(
-      `SELECT lock_key, lock_owner FROM automation_locks
-       WHERE expires_at < now() - ($1 * interval '1 millisecond')`,
-      [staleAfterMs],
-    );
-    for (const row of stale.rows) {
-      await client.query(`DELETE FROM automation_locks WHERE lock_key = $1`, [
-        row.lock_key,
-      ]);
-    }
-    await client.query(
-      `UPDATE automation_tasks
-       SET status = 'queued', locked_at = NULL, lock_owner = NULL, available_at = now(),
-           updated_at = now()
-       WHERE status = 'running'
-         AND (locked_at IS NULL OR locked_at < now() - ($1 * interval '1 millisecond'))`,
-      [staleAfterMs],
-    );
-  });
-}
+  const nowMs = Date.now();
+  const cutoffIso = new Date(nowMs - staleAfterMs).toISOString();
 
-async function acquireLock(
-  client: { query: (text: string, values?: unknown[]) => Promise<{ rows: Row[] }> },
-  lockKey: string,
-  owner: string,
-  ttlMs: number,
-): Promise<boolean> {
-  const result = await client.query(
-    `INSERT INTO automation_locks (lock_key, lock_owner, expires_at)
-     VALUES ($1,$2, now() + ($3 * interval '1 millisecond'))
-     ON CONFLICT (lock_key) DO UPDATE
-       SET lock_owner = EXCLUDED.lock_owner, expires_at = EXCLUDED.expires_at
-       WHERE automation_locks.expires_at <= now()
-     RETURNING lock_key`,
-    [lockKey, owner, ttlMs],
-  );
-  return Boolean(result.rows[0]);
+  // Release expired/stale global locks.
+  const locks = await (
+    await import("@/lib/db/firestore")
+  ).listGlobalRows("automationLocks");
+  for (const lock of locks) {
+    const expiresAt = lock.expires_at ? new Date(String(lock.expires_at)).getTime() : 0;
+    if (expiresAt < nowMs - staleAfterMs) {
+      await (
+        await import("@/lib/db/firestore")
+      ).removeGlobalRow("automationLocks", String(lock.id));
+    }
+  }
+
+  // Re-queue stale running tasks (collection group scan).
+  const { getFirestoreDb } = await import("@/lib/db/firestore");
+  const db = getFirestoreDb();
+  const snapshot = await db.collectionGroup("automationTasks").get();
+  const staleTasks = snapshot.docs
+    .map((d) => ({ id: d.id, ...(d.data() as Row) }) as Row)
+    .filter((r) => {
+      if (r.status !== "running") return false;
+      if (!r.locked_at) return true;
+      return String(r.locked_at) < cutoffIso;
+    });
+  for (const task of staleTasks) {
+    const userId = String(task.user_id);
+    await patchRow(userId, "automationTasks", String(task.id), {
+      status: "queued",
+      locked_at: null,
+      lock_owner: null,
+      available_at: nowIso(),
+    });
+  }
 }
 
 export async function claimTasks(input: {
@@ -558,66 +618,76 @@ export async function claimTasks(input: {
   owner: string;
   lockTtlMs: number;
 }): Promise<AutomationTaskView[]> {
-  return transaction(async (client) => {
-    const candidates = await client.query<Row>(
-      `SELECT * FROM automation_tasks
-       WHERE status = 'queued' AND available_at <= now()
-         AND NOT EXISTS (
-           SELECT 1 FROM automation_locks
-           WHERE lock_key = 'automation-task-lock:' || automation_tasks.id::text
-             AND expires_at > now()
-         )
-       ORDER BY created_at ASC
-       LIMIT $1
-       FOR UPDATE SKIP LOCKED`,
-      [input.limit],
-    );
-    const claimed: AutomationTaskView[] = [];
-    for (const row of candidates.rows) {
-      const taskId = String(row.id);
-      const locked = await acquireLock(
-        client,
-        `automation-task-lock:${taskId}`,
-        input.owner,
-        input.lockTtlMs,
-      );
-      if (!locked) continue;
-      if (row.schedule_id) {
-        const scheduleLocked = await acquireLock(
-          client,
-          `automation-schedule:${String(row.schedule_id)}`,
-          input.owner,
-          input.lockTtlMs,
-        );
-        if (!scheduleLocked) continue;
-      }
-      const updated = await client.query<Row>(
-        `UPDATE automation_tasks
-         SET status = 'running', attempt_count = attempt_count + 1,
-             locked_at = now(), lock_owner = $2, updated_at = now()
-         WHERE id = $1 AND status = 'queued' RETURNING *`,
-        [taskId, input.owner],
-      );
-      if (updated.rows[0]) claimed.push(toTask(updated.rows[0]));
-    }
-    return claimed;
-  });
-}
+  // Find candidates across users via collection group (read-only scan), then claim each in a transaction.
+  const { getFirestoreDb } = await import("@/lib/db/firestore");
+  const db = getFirestoreDb();
+  const snapshot = await db.collectionGroup("automationTasks").get();
+  const nowMs = Date.now();
+  const candidates = snapshot.docs
+    .map((d) => ({ id: d.id, ...(d.data() as Row) }) as Row)
+    .filter((r) => r.status === "queued" && asDate(r.available_at).getTime() <= nowMs)
+    .sort((a, b) => asDate(a.created_at).getTime() - asDate(b.created_at).getTime())
+    .slice(0, Math.max(input.limit * 3, input.limit)); // overfetch; some may lose race
 
-async function releaseTaskLocks(
-  client: {
-    query: (text: string, values?: unknown[]) => Promise<unknown>;
-  },
-  task: { id: string; scheduleId: string | null },
-): Promise<void> {
-  await client.query(`DELETE FROM automation_locks WHERE lock_key = $1`, [
-    `automation-task-lock:${task.id}`,
-  ]);
-  if (task.scheduleId) {
-    await client.query(`DELETE FROM automation_locks WHERE lock_key = $1`, [
-      `automation-schedule:${task.scheduleId}`,
-    ]);
+  const claimed: AutomationTaskView[] = [];
+  for (const candidate of candidates) {
+    if (claimed.length >= input.limit) break;
+    const taskId = String(candidate.id);
+    const userId = String(candidate.user_id);
+    const scheduleId = asString(candidate.schedule_id);
+
+    try {
+      const claimedTask = await withTransaction(async (tx) => {
+        // READS FIRST
+        const task = await tx.get(userId, "automationTasks", taskId);
+        const tLockId = taskLockKey(taskId);
+        const taskLock = await tx.getGlobal("automationLocks", tLockId);
+        const sLockId = scheduleId ? scheduleLockKey(scheduleId) : null;
+        const scheduleLock = sLockId
+          ? await tx.getGlobal("automationLocks", sLockId)
+          : null;
+
+        // DECIDE
+        if (!task || task.status !== "queued") return null;
+        if (asDate(task.available_at).getTime() > Date.now()) return null;
+        if (!isLockExpired(taskLock, Date.now())) return null;
+        if (sLockId && !isLockExpired(scheduleLock, Date.now())) return null;
+
+        // WRITES
+        const expiresAt = new Date(Date.now() + input.lockTtlMs).toISOString();
+        tx.setGlobal("automationLocks", tLockId, {
+          lock_key: `automation-task-lock:${taskId}`,
+          lock_owner: input.owner,
+          expires_at: expiresAt,
+        });
+        if (sLockId && scheduleId) {
+          tx.setGlobal("automationLocks", sLockId, {
+            lock_key: `automation-schedule:${scheduleId}`,
+            lock_owner: input.owner,
+            expires_at: expiresAt,
+          });
+        }
+        tx.update(userId, "automationTasks", taskId, {
+          status: "running",
+          attempt_count: Number(task.attempt_count ?? 0) + 1,
+          locked_at: nowIso(),
+          lock_owner: input.owner,
+        });
+
+        return toTask({
+          ...task,
+          status: "running",
+          attempt_count: Number(task.attempt_count ?? 0) + 1,
+          locked_at: nowIso(),
+          lock_owner: input.owner,
+        });
+      });
+      if (claimedTask) claimed.push(claimedTask);
+    } catch {
+      // Contention / transaction conflict: skip this candidate.
+    }
   }
+  return claimed;
 }
 
 export async function finishTask(input: {
@@ -629,31 +699,44 @@ export async function finishTask(input: {
   errorMessage?: string | null;
   availableAt?: Date | null;
 }): Promise<AutomationTaskView> {
-  return transaction(async (client) => {
-    const updated = await client.query<Row>(
-      `UPDATE automation_tasks
-       SET status = $3, result = $4::jsonb, last_error_code = $5,
-           last_error_message = $6, available_at = COALESCE($7, available_at),
-           locked_at = NULL, lock_owner = NULL, updated_at = now(),
-           completed_at = CASE WHEN $3 IN ('succeeded','failed','dead_letter','skipped','cancelled')
-             THEN now() ELSE NULL END
-       WHERE id = $1 AND user_id = $2 AND status = 'running' RETURNING *`,
-      [
-        input.taskId,
-        input.userId,
-        input.status,
-        JSON.stringify(input.result),
-        input.errorCode ?? null,
-        input.errorMessage ?? null,
-        input.availableAt ?? null,
-      ],
-    );
-    if (!updated.rows[0]) throw new AppError("CONFLICT", "Task is no longer running.");
-    await releaseTaskLocks(client, {
-      id: input.taskId,
-      scheduleId: asString(updated.rows[0].schedule_id),
-    });
-    return toTask(updated.rows[0]);
+  return withTransaction(async (tx) => {
+    // READS
+    const task = await tx.get(input.userId, "automationTasks", input.taskId);
+    if (!task) throw new AppError("NOT_FOUND", "Task not found.");
+    if (asString(task.user_id) !== input.userId) {
+      throw new AppError("FORBIDDEN", "You do not have access to this task.");
+    }
+    if (task.status !== "running") {
+      throw new AppError("CONFLICT", "Task is no longer running.");
+    }
+
+    // WRITES
+    const completed =
+      input.status === "succeeded" ||
+      input.status === "failed" ||
+      input.status === "dead_letter" ||
+      input.status === "skipped" ||
+      input.status === "cancelled";
+    const patch: Row = {
+      status: input.status,
+      result: input.result,
+      last_error_code: input.errorCode ?? null,
+      last_error_message: input.errorMessage ?? null,
+      locked_at: null,
+      lock_owner: null,
+      completed_at: completed ? nowIso() : null,
+    };
+    if (input.availableAt) {
+      patch.available_at = input.availableAt.toISOString();
+    }
+    tx.update(input.userId, "automationTasks", input.taskId, patch);
+    tx.deleteGlobal("automationLocks", taskLockKey(input.taskId));
+    const scheduleId = asString(task.schedule_id);
+    if (scheduleId) {
+      tx.deleteGlobal("automationLocks", scheduleLockKey(scheduleId));
+    }
+
+    return toTask({ ...task, ...patch, id: input.taskId });
   });
 }
 
@@ -664,17 +747,14 @@ export async function logAutomationEvent(input: {
   eventType: string;
   metadata?: Record<string, unknown>;
 }): Promise<void> {
-  await query(
-    `INSERT INTO automation_events (user_id, run_id, task_id, event_type, metadata)
-     VALUES ($1,$2,$3,$4,$5::jsonb)`,
-    [
-      input.userId,
-      input.runId ?? null,
-      input.taskId ?? null,
-      input.eventType,
-      JSON.stringify(input.metadata ?? {}),
-    ],
-  );
+  const id = newId();
+  await saveRow(input.userId, "automationEvents", id, {
+    user_id: input.userId,
+    run_id: input.runId ?? null,
+    task_id: input.taskId ?? null,
+    event_type: input.eventType,
+    metadata: input.metadata ?? {},
+  });
 }
 
 export async function listAutomationEvents(
@@ -690,10 +770,11 @@ export async function listAutomationEvents(
     createdAt: Date;
   }>
 > {
-  const { rows } = await query<Row>(
-    `SELECT * FROM automation_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2`,
-    [userId, Math.min(Math.max(limit, 1), 500)],
-  );
+  const rows = await listRows(userId, "automationEvents", {
+    orderBy: "created_at",
+    direction: "desc",
+    limit: Math.min(Math.max(limit, 1), 500),
+  });
   return rows.map((row) => ({
     id: String(row.id),
     runId: asString(row.run_id),
@@ -705,5 +786,5 @@ export async function listAutomationEvents(
 }
 
 export function newTaskId(): string {
-  return randomUUID();
+  return newId();
 }

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import type { GeneratedContent } from "@/lib/validation/document-generation";
 import type { ArtifactType, PrepareApplicationInput } from "@/lib/validation/submission";
 import { AppError } from "@/lib/errors";
+import { patchRow } from "@/lib/db/firestore";
 import {
   createArtifactVersion,
   getOrCreateApplication,
@@ -263,23 +264,16 @@ export async function prepareApplicationPackage(
       });
     } else if (application.status === "ready_for_review") {
       // Package changed but state is already review; clear stale approval hash.
-      finalApplication = await (async () => {
-        const { query } = await import("@/lib/db/client");
-        const { rows } = await query<Record<string, unknown>>(
-          `UPDATE applications
-           SET approved_package_hash = NULL, updated_at = now()
-           WHERE id = $1 AND user_id = $2 AND status = 'ready_for_review'
-           RETURNING *`,
-          [application.id, userId],
-        );
-        return rows[0]
-          ? {
-              ...application,
-              approvedPackageHash: null,
-              updatedAt: new Date(String(rows[0].updated_at)),
-            }
-          : application;
-      })();
+      const updated = await patchRow(userId, "applications", application.id, {
+        approved_package_hash: null,
+      });
+      finalApplication = updated
+        ? {
+            ...application,
+            approvedPackageHash: null,
+            updatedAt: new Date(String(updated.updated_at ?? Date.now())),
+          }
+        : application;
     }
   }
 

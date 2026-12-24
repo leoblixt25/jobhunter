@@ -1,7 +1,11 @@
 rules_version = '2';
 
-// Phase 1 placeholder rules for local emulator development.
-// Production rules must enforce strict tenant isolation and least privilege.
+// Deny all direct client access (including emulator development).
+// JobHunter accesses Cloud Firestore exclusively through the Cloudflare Worker
+// using Admin service-account credentials (Firestore REST v1 in workerd), with
+// server-derived user_id ownership checks on
+// every read and write (src/lib/db/repositories/*). Client SDKs only use Firebase
+// Auth and Storage; therefore no client Firestore rule is opened.
 service cloud.firestore {
   match /databases/{database}/documents {
     match /{document=**} {

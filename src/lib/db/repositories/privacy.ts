@@ -1,16 +1,28 @@
 ﻿import "server-only";
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { getServerEnv } from "@/env";
-import { query, transaction } from "@/lib/db/client";
+import {
+  appendAuditEvent,
+  deleteUserAuditEvents,
+  deleteUserCollections,
+  getRow,
+  listGlobalRows,
+  listRows,
+  newId,
+  nowIso,
+  patchRow,
+  saveGlobalRow,
+  saveRow,
+  withTransaction,
+  type Row,
+} from "@/lib/db/firestore";
 import { getFirebaseAdmin } from "@/lib/firebase/server";
 import { AppError } from "@/lib/errors";
 import type {
   DeletionRequestInput,
   RetentionSettingsInput,
 } from "@/lib/validation/privacy";
-
-type Row = Record<string, unknown>;
 
 export type RetentionSettings = {
   dataRetentionDays: number;
@@ -76,11 +88,16 @@ function mergeMetadata(row: Row): Record<string, unknown> {
 }
 
 function toAuditEvent(row: Row): AuditEventRecord {
+  const payload = asJson<Row>(row.payload, {});
   return {
     id: String(row.id),
     eventType: String(row.event_type),
     entityType: String(row.entity_type),
-    entityId: asString(row.entity_id) ?? asString(row.entity_id_text),
+    entityId:
+      asString(row.entity_id) ??
+      asString(row.entity_id_text) ??
+      asString(payload.entity_id) ??
+      asString(payload.entityId),
     metadata: mergeMetadata(row),
     createdAt: asDate(row.created_at),
   };
@@ -109,13 +126,6 @@ function toExportRequest(row: Row): ExportRequestRecord {
   };
 }
 
-function quoteIdentifier(value: string): string {
-  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(value)) {
-    throw new AppError("INTERNAL_ERROR", "Unexpected database identifier.");
-  }
-  return `"${value}"`;
-}
-
 export function subjectHash(userId: string): string {
   const env = getServerEnv();
   const salt = env.FIREBASE_PROJECT_ID ?? "";
@@ -123,12 +133,8 @@ export function subjectHash(userId: string): string {
 }
 
 export async function getRetentionSettings(userId: string): Promise<RetentionSettings> {
-  const { rows } = await query<Row>(
-    `SELECT data_retention_days, ai_raw_data_retention_days
-     FROM user_preferences WHERE user_id = $1`,
-    [userId],
-  );
-  if (!rows[0]) {
+  const row = await getRow(userId, "preferences", userId);
+  if (!row) {
     const env = getServerEnv();
     return {
       dataRetentionDays: env.DATA_RETENTION_DAYS,
@@ -136,8 +142,8 @@ export async function getRetentionSettings(userId: string): Promise<RetentionSet
     };
   }
   return {
-    dataRetentionDays: Number(rows[0].data_retention_days ?? 365),
-    aiRawDataRetentionDays: Number(rows[0].ai_raw_data_retention_days ?? 30),
+    dataRetentionDays: Number(row.data_retention_days ?? 365),
+    aiRawDataRetentionDays: Number(row.ai_raw_data_retention_days ?? 30),
   };
 }
 
@@ -145,31 +151,24 @@ export async function updateRetentionSettings(
   userId: string,
   input: RetentionSettingsInput,
 ): Promise<RetentionSettings> {
-  const { rows } = await query<Row>(
-    `UPDATE user_preferences
-     SET data_retention_days = $2, ai_raw_data_retention_days = $3, updated_at = now()
-     WHERE user_id = $1
-     RETURNING data_retention_days, ai_raw_data_retention_days`,
-    [userId, input.dataRetentionDays, input.aiRawDataRetentionDays],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Preferences not found.");
+  const existing = await getRow(userId, "preferences", userId);
+  if (!existing) throw new AppError("NOT_FOUND", "Preferences not found.");
 
-  await query(
-    `INSERT INTO audit_events (user_id, event_type, entity_type, subject_hash, metadata)
-     VALUES ($1, 'privacy.retention_updated', 'user_preferences', $2, $3::jsonb)`,
-    [
-      userId,
-      subjectHash(userId),
-      JSON.stringify({
-        dataRetentionDays: input.dataRetentionDays,
-        aiRawDataRetentionDays: input.aiRawDataRetentionDays,
-      }),
-    ],
-  );
+  await saveRow(userId, "preferences", userId, {
+    ...existing,
+    data_retention_days: input.dataRetentionDays,
+    ai_raw_data_retention_days: input.aiRawDataRetentionDays,
+  });
+
+  await appendAuditEvent(userId, "privacy.retention_updated", "user_preferences", {
+    dataRetentionDays: input.dataRetentionDays,
+    aiRawDataRetentionDays: input.aiRawDataRetentionDays,
+    subject_hash: subjectHash(userId),
+  });
 
   return {
-    dataRetentionDays: Number(rows[0].data_retention_days),
-    aiRawDataRetentionDays: Number(rows[0].ai_raw_data_retention_days),
+    dataRetentionDays: input.dataRetentionDays,
+    aiRawDataRetentionDays: input.aiRawDataRetentionDays,
   };
 }
 
@@ -178,14 +177,12 @@ export async function listAuditEvents(
   limit = 100,
 ): Promise<AuditEventRecord[]> {
   const safeLimit = Math.min(Math.max(limit, 1), 200);
-  const { rows } = await query<Row>(
-    `SELECT id, event_type, entity_type, entity_id, entity_id_text, metadata, payload, created_at
-     FROM audit_events
-     WHERE user_id = $1
-     ORDER BY created_at DESC
-     LIMIT $2`,
-    [userId, safeLimit],
-  );
+  const rows = await listGlobalRows("auditEvents", {
+    where: { user_id: userId },
+    orderBy: "created_at",
+    direction: "desc",
+    limit: safeLimit,
+  });
   return rows.map(toAuditEvent);
 }
 
@@ -194,45 +191,47 @@ export async function createDeletionRequest(
   input: DeletionRequestInput,
 ): Promise<DeletionRequestRecord> {
   const hash = subjectHash(userId);
-  return transaction(async (client) => {
-    const existing = await client.query<Row>(
-      `SELECT id FROM user_deletion_requests
-       WHERE user_id = $1 AND status = 'requested'
-       ORDER BY requested_at DESC LIMIT 1`,
-      [userId],
-    );
-    if (existing.rows[0]) {
-      const { rows } = await client.query<Row>(
-        `SELECT * FROM user_deletion_requests WHERE id = $1 AND user_id = $2`,
-        [existing.rows[0].id, userId],
-      );
-      return toDeletionRequest(rows[0]);
+  return withTransaction(async (tx) => {
+    // READS FIRST
+    const existing =
+      (await tx.list(userId, "userDeletionRequests"))
+        .filter((row) => row.status === "requested")
+        .sort((a, b) =>
+          String(b.requested_at ?? "").localeCompare(String(a.requested_at ?? "")),
+        )[0] ?? null;
+
+    // WRITES
+    if (existing) {
+      return toDeletionRequest(existing);
     }
 
-    const { rows } = await client.query<Row>(
-      `INSERT INTO user_deletion_requests (
-         id, user_id, subject_hash, status, confirmation_phrase, metadata
-       ) VALUES ($1,$2,$3,'requested',$4,$5::jsonb)
-       RETURNING *`,
-      [
-        randomUUID(),
-        userId,
-        hash,
-        input.confirmationPhrase,
-        JSON.stringify({
-          reason: input.reason?.trim() || null,
-          requestedBy: "user",
-        }),
-      ],
-    );
+    const id = newId();
+    const row: Row = {
+      user_id: userId,
+      subject_hash: hash,
+      status: "requested",
+      confirmation_phrase: input.confirmationPhrase,
+      requested_at: nowIso(),
+      completed_at: null,
+      metadata: {
+        reason: input.reason?.trim() || null,
+        requestedBy: "user",
+      },
+    };
+    tx.set(userId, "userDeletionRequests", id, row);
+    // Store subject_hash/entity_id_text at top level to match audit schema intent.
+    tx.setGlobal("auditEvents", newId(), {
+      user_id: userId,
+      event_type: "privacy.deletion_requested",
+      entity_type: "user_deletion_request",
+      entity_id: id,
+      entity_id_text: id,
+      subject_hash: hash,
+      payload: { status: "requested" },
+      metadata: {},
+    });
 
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, entity_id_text, subject_hash, metadata)
-       VALUES ($1, 'privacy.deletion_requested', 'user_deletion_request', $2, $2::text, $3, $4::jsonb)`,
-      [userId, rows[0].id, hash, JSON.stringify({ status: "requested" })],
-    );
-
-    return toDeletionRequest(rows[0]);
+    return toDeletionRequest({ ...row, id, created_at: nowIso() });
   });
 }
 
@@ -240,32 +239,33 @@ export async function getDeletionRequest(
   userId: string,
   id: string,
 ): Promise<DeletionRequestRecord> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM user_deletion_requests WHERE id = $1 AND user_id = $2`,
-    [id, userId],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Deletion request not found.");
-  return toDeletionRequest(rows[0]);
+  const row = await getRow(userId, "userDeletionRequests", id);
+  if (!row || asString(row.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Deletion request not found.");
+  }
+  return toDeletionRequest(row);
 }
 
 export async function listDeletionRequests(
   userId: string,
 ): Promise<DeletionRequestRecord[]> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM user_deletion_requests WHERE user_id = $1 ORDER BY requested_at DESC`,
-    [userId],
-  );
+  const rows = await listRows(userId, "userDeletionRequests", {
+    orderBy: "requested_at",
+    direction: "desc",
+  });
   return rows.map(toDeletionRequest);
 }
 
 export async function createExportRequest(userId: string): Promise<ExportRequestRecord> {
-  const { rows } = await query<Row>(
-    `INSERT INTO data_export_requests (id, user_id, status, metadata)
-     VALUES ($1,$2,'requested',$3::jsonb)
-     RETURNING *`,
-    [randomUUID(), userId, JSON.stringify({ requestedBy: "user" })],
-  );
-  return toExportRequest(rows[0]);
+  const id = newId();
+  const row = await saveRow(userId, "dataExportRequests", id, {
+    user_id: userId,
+    status: "requested",
+    requested_at: nowIso(),
+    expires_at: null,
+    metadata: { requestedBy: "user" },
+  });
+  return toExportRequest(row);
 }
 
 export async function markExportRequest(
@@ -274,17 +274,22 @@ export async function markExportRequest(
   status: ExportRequestRecord["status"],
   metadata: Record<string, unknown>,
 ): Promise<ExportRequestRecord> {
+  const existing = await getRow(userId, "dataExportRequests", id);
+  if (!existing || asString(existing.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Export request not found.");
+  }
   const expiresAt =
-    status === "ready" ? new Date(Date.now() + 24 * 60 * 60 * 1000) : null;
-  const { rows } = await query<Row>(
-    `UPDATE data_export_requests
-     SET status = $3, expires_at = $4, metadata = COALESCE(metadata, '{}'::jsonb) || $5::jsonb
-     WHERE id = $1 AND user_id = $2
-     RETURNING *`,
-    [id, userId, status, expiresAt, JSON.stringify(metadata)],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Export request not found.");
-  return toExportRequest(rows[0]);
+    status === "ready" ? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() : null;
+  const row =
+    (await patchRow(userId, "dataExportRequests", id, {
+      status,
+      expires_at: expiresAt,
+      metadata: {
+        ...asJson<Record<string, unknown>>(existing.metadata, {}),
+        ...metadata,
+      },
+    })) ?? existing;
+  return toExportRequest(row);
 }
 
 function serializeValue(value: unknown): unknown {
@@ -301,41 +306,43 @@ function serializeValue(value: unknown): unknown {
   }
   return value;
 }
-
-async function listUserScopedTables(): Promise<string[]> {
-  const { rows } = await query<Row>(
-    `SELECT table_name
-     FROM information_schema.columns
-     WHERE table_schema = 'public' AND column_name = 'user_id'
-     GROUP BY table_name
-     ORDER BY table_name`,
-  );
-  return rows.map((row) => String(row.table_name));
-}
-
 export async function buildUserDataExport(
   userId: string,
 ): Promise<Record<string, unknown>> {
-  const tables = await listUserScopedTables();
+  const { USER_COLLECTIONS } = await import("@/lib/db/firestore");
   const tableData: Record<string, unknown[]> = {};
 
-  for (const table of tables) {
-    const q = quoteIdentifier(table);
-    const { rows } = await query<Row>(`SELECT * FROM ${q} WHERE user_id = $1`, [userId]);
-    tableData[table] = rows.map((row) => serializeValue(row) as Record<string, unknown>);
+  for (const collection of USER_COLLECTIONS) {
+    const rows = await listRows(userId, collection);
+    tableData[collection] = rows.map(
+      (row) => serializeValue(row) as Record<string, unknown>,
+    );
   }
 
-  const userResult = await query<Row>(
-    `SELECT id, email, display_name, photo_url, status, created_at, updated_at, deleted_at
-     FROM users WHERE id = $1`,
-    [userId],
+  const userRow = await (
+    await import("@/lib/db/firestore")
+  ).getGlobalRow("users", userId);
+  const user = userRow
+    ? (serializeValue({
+        id: userRow.id,
+        email: userRow.email,
+        display_name: userRow.display_name,
+        photo_url: userRow.photo_url,
+        status: userRow.status,
+        created_at: userRow.created_at,
+        updated_at: userRow.updated_at,
+        deleted_at: userRow.deleted_at,
+      }) as Record<string, unknown>)
+    : null;
+
+  // Include audit events for this user (global collection).
+  tableData["auditEvents"] = (await listAuditEvents(userId, 200)).map(
+    (row) => serializeValue(row) as Record<string, unknown>,
   );
 
   return {
     generatedAt: new Date().toISOString(),
-    user: userResult.rows[0]
-      ? (serializeValue(userResult.rows[0]) as Record<string, unknown>)
-      : null,
+    user,
     tables: tableData,
   };
 }
@@ -347,108 +354,69 @@ export type DeletionProcessingSummary = {
   results: Array<{ id: string; status: "completed" | "failed"; message?: string }>;
 };
 
-async function deleteUserOwnedRows(
-  client: {
-    query: (
-      text: string,
-      values?: unknown[],
-    ) => Promise<{ rows: Row[]; rowCount: number | null }>;
-  },
-  userId: string,
-): Promise<void> {
-  const tablesResult = await client.query(
-    `SELECT table_name
-     FROM information_schema.columns
-     WHERE table_schema = 'public' AND column_name = 'user_id'
-     GROUP BY table_name
-     ORDER BY table_name`,
-    [],
-  );
-  const tables = tablesResult.rows
-    .map((row) => String(row.table_name))
-    .filter((name) => name !== "users");
-
-  // Best-effort ordered deletion using savepoints to survive FK ordering issues.
-  const pending = new Set(tables);
-  for (let pass = 0; pass < 3 && pending.size > 0; pass += 1) {
-    for (const table of [...pending]) {
-      const q = quoteIdentifier(table);
-      const savepoint = `sp_${table.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 40)}`;
-      try {
-        await client.query(`SAVEPOINT ${savepoint}`);
-        await client.query(`DELETE FROM ${q} WHERE user_id = $1`, [userId]);
-        await client.query(`RELEASE SAVEPOINT ${savepoint}`);
-        pending.delete(table);
-      } catch {
-        await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
-        await client.query(`RELEASE SAVEPOINT ${savepoint}`);
-      }
-    }
-  }
-
-  // Final attempt without savepoint for remaining tables (surfaces real errors).
-  for (const table of pending) {
-    const q = quoteIdentifier(table);
-    await client.query(`DELETE FROM ${q} WHERE user_id = $1`, [userId]);
-  }
-
-  await client.query(`DELETE FROM users WHERE id = $1`, [userId]);
-}
-
 export async function processDeletionRequests(options?: {
   limit?: number;
 }): Promise<DeletionProcessingSummary> {
   const limit = Math.min(Math.max(options?.limit ?? 10, 1), 50);
-  const { rows } = await query<Row>(
-    `SELECT id, user_id, subject_hash, metadata
-     FROM user_deletion_requests
-     WHERE status = 'requested'
-     ORDER BY requested_at ASC
-     LIMIT $1`,
-    [limit],
-  );
+
+  // Find requested deletion requests across users via collection group scan.
+  const { getFirestoreDb } = await import("@/lib/db/firestore");
+  const db = getFirestoreDb();
+  const snapshot = await db.collectionGroup("userDeletionRequests").get();
+  const pending = snapshot.docs
+    .map((d) => ({ id: d.id, ...(d.data() as Row) }) as Row)
+    .filter((r) => r.status === "requested")
+    .sort((a, b) =>
+      String(a.requested_at ?? "").localeCompare(String(b.requested_at ?? "")),
+    )
+    .slice(0, limit);
 
   const summary: DeletionProcessingSummary = {
-    scanned: rows.length,
+    scanned: pending.length,
     completed: 0,
     failed: 0,
     results: [],
   };
 
-  for (const row of rows) {
+  for (const row of pending) {
     const requestId = String(row.id);
     const userId = String(row.user_id);
     const hash = String(row.subject_hash);
     try {
-      const userResult = await query<Row>(
-        `SELECT firebase_uid FROM users WHERE id = $1`,
-        [userId],
-      );
-      const firebaseUid = asString(userResult.rows[0]?.firebase_uid);
+      const userRow = await (
+        await import("@/lib/db/firestore")
+      ).getGlobalRow("users", userId);
+      const firebaseUid = asString(userRow?.firebase_uid) ?? asString(userRow?.id);
       if (!firebaseUid) {
         throw new AppError("NOT_FOUND", "User record not found for deletion request.");
       }
 
-      await transaction(async (client) => {
-        const locked = await client.query<Row>(
-          `SELECT id, status FROM user_deletion_requests WHERE id = $1 FOR UPDATE`,
-          [requestId],
-        );
-        if (!locked.rows[0] || String(locked.rows[0].status) !== "requested") {
+      // Mark request completed before deleting user-owned data (the request doc will be deleted with user data;
+      // we record a pseudonymous audit event after).
+      await withTransaction(async (tx) => {
+        const locked = await tx.get(userId, "userDeletionRequests", requestId);
+        if (!locked || String(locked.status) !== "requested") {
           throw new AppError("CONFLICT", "Deletion request is no longer pending.");
         }
+        tx.update(userId, "userDeletionRequests", requestId, {
+          status: "completed",
+          completed_at: nowIso(),
+        });
+      });
 
-        await deleteUserOwnedRows(client, userId);
+      // Delete user-owned subcollections/user doc and user audit events (global).
+      await deleteUserCollections(userId);
+      await deleteUserAuditEvents(userId);
 
-        await client.query(
-          `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id_text, subject_hash, metadata)
-           VALUES (NULL, 'privacy.deletion_completed', 'user_deletion_request', $1, $2, $3::jsonb)`,
-          [
-            requestId,
-            hash,
-            JSON.stringify({ status: "completed", processedBy: "internal" }),
-          ],
-        );
+      // Record pseudonymous completion audit event (no user_id) so trail survives deletion.
+      await saveGlobalRow("auditEvents", newId(), {
+        user_id: null,
+        event_type: "privacy.deletion_completed",
+        entity_type: "user_deletion_request",
+        entity_id_text: requestId,
+        subject_hash: hash,
+        payload: { status: "completed", processedBy: "internal" },
+        metadata: {},
       });
 
       // Delete Firebase Auth user after DB deletion succeeds.
@@ -456,20 +424,19 @@ export async function processDeletionRequests(options?: {
         const admin = getFirebaseAdmin();
         await admin.auth.deleteUser(firebaseUid);
       } catch (error) {
-        // DB is already deleted; record a pseudonymous failure event for operator follow-up.
-        await query(
-          `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id_text, subject_hash, metadata)
-           VALUES (NULL, 'privacy.deletion_auth_cleanup_failed', 'user_deletion_request', $1, $2, $3::jsonb)`,
-          [
-            requestId,
-            hash,
-            JSON.stringify({
-              status: "completed_db_only",
-              message:
-                error instanceof Error ? error.message : "Firebase Auth deletion failed.",
-            }),
-          ],
-        );
+        await saveGlobalRow("auditEvents", newId(), {
+          user_id: null,
+          event_type: "privacy.deletion_auth_cleanup_failed",
+          entity_type: "user_deletion_request",
+          entity_id_text: requestId,
+          subject_hash: hash,
+          payload: {
+            status: "completed_db_only",
+            message:
+              error instanceof Error ? error.message : "Firebase Auth deletion failed.",
+          },
+          metadata: {},
+        });
       }
 
       summary.completed += 1;
@@ -479,15 +446,17 @@ export async function processDeletionRequests(options?: {
         error instanceof Error ? error.message : "Deletion processing failed.";
       summary.failed += 1;
       summary.results.push({ id: requestId, status: "failed", message });
-      await query(
-        `UPDATE user_deletion_requests
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb
-         WHERE id = $1 AND status = 'requested'`,
-        [
-          requestId,
-          JSON.stringify({ lastError: message, lastErrorAt: new Date().toISOString() }),
-        ],
-      ).catch(() => undefined);
+      try {
+        await patchRow(userId, "userDeletionRequests", requestId, {
+          metadata: {
+            ...asJson<Record<string, unknown>>(row.metadata, {}),
+            lastError: message,
+            lastErrorAt: new Date().toISOString(),
+          },
+        });
+      } catch {
+        // best-effort
+      }
     }
   }
 

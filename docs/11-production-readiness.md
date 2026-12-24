@@ -11,9 +11,9 @@ This is the Phase 10 operational readiness checklist for JobHunter. It complemen
 | Area | Status | Evidence / note |
 |---|---|---|
 | Phases 1–10 local verification | **PASS** | `format`, `format:check`, `lint`, `typecheck`, `npm test` (98 tests / 19 files), `build`, E2E (7 passed) at `32264f6`. See [13-final-test-report.md](./13-final-test-report.md). |
-| Real `DATABASE_URL` migration run | **BLOCKED** | No migration has been executed against a real target PostgreSQL database. |
+| Cloud Firestore database + Admin secrets | **BLOCKED** | `jobhunter-583de` Firestore is reachable but currently has 0 collections; Admin secrets must be configured on the Worker. `firestore.rules` remains deny-all for direct clients. |
 | Valid `GEMINI_API_KEY` | **BLOCKED** | No valid production key has been confirmed. |
-| Cloudflare Workers (Free) runtime + secrets (Firebase Spark) | **BLOCKED** | Spark cannot run App Hosting/Functions/Cloud Run; Cloudflare account/env vars, PostgreSQL, and Firebase authorized domain are not configured. |
+| Cloudflare Workers (Free) runtime + secrets (Firebase Spark) | **BLOCKED** | Spark cannot run App Hosting/Functions/Cloud Run; Cloudflare account/env vars, Firestore Admin secrets, and Firebase authorized domain are not configured. |
 | Real authorized submission connector | **BLOCKED** | No real authorized ATS/provider submission connector is configured; default is assisted mode only. |
 | Deployment | **NOT PERFORMED** | No dev/staging/prod rollout has been executed by this work. |
 
@@ -48,8 +48,8 @@ Status values: **PASS** (verified), **PARTIAL** (unit/local only), **NOT VERIFIE
 
 | ID | Requirement | Evidence required | Current |
 |---|---|---|---|
-| C-01 | Separate Firebase projects, PostgreSQL DBs, buckets, and secrets for dev/staging/prod | Project inventory | BLOCKED (only `jobhunter-583de` is configured in repo defaults) |
-| C-02 | Server-only secrets stored in Secret Manager/App Hosting secret config | Secret inventory | BLOCKED |
+| C-01 | Separate Firebase projects, Firestore databases, buckets, and secrets for dev/staging/prod | Project inventory | BLOCKED (only `jobhunter-583de` is configured in repo defaults) |
+| C-02 | Server-only secrets stored as Cloudflare Worker secrets | Secret inventory | BLOCKED |
 | C-03 | Public `NEXT_PUBLIC_*` values reviewed; no server secret prefixed `NEXT_PUBLIC_` | Bundle scan | NOT VERIFIED |
 | C-04 | Least-privilege service accounts for app, workers, scheduler | IAM review | NOT VERIFIED |
 | C-05 | Rotation/revocation procedure tested | Rotation drill | NOT VERIFIED |
@@ -110,7 +110,7 @@ Current implementation provides both document generation export (`/api/document-
 ### 4.2 Deletion workflow (required)
 
 1. Mark account disabled/deleted and revoke sessions/tokens where possible.
-2. Delete or anonymize user-owned PostgreSQL records per the approved policy.
+2. Delete or anonymize user-owned Cloud Firestore subcollections under `users/{uid}` per the approved policy.
 3. Delete user-scoped Cloud Storage objects.
 4. Emit an audit event with operator/system context and no PII payload.
 5. Retain only legally/operationally required minimal records.
@@ -140,9 +140,9 @@ Current implementation provides both document generation export (`/api/document-
 
 Production release requires all blockers below to be closed and evidence attached in [13-final-test-report.md](./13-final-test-report.md):
 
-1. Real `DATABASE_URL` migration run completed and recorded.
+1. Cloud Firestore `(default)` database created in `jobhunter-583de` with Admin secrets set on the Worker; `firestore.rules` remains deny-all for direct clients.
 2. Valid `GEMINI_API_KEY` confirmed server-side; AI smoke test passed.
-3. Cloudflare Worker deployed with all public vars/server secrets set, migrations applied to PostgreSQL, and the Workers domain added to Firebase Auth authorized domains (Firebase stays on Spark).
+3. Cloudflare Worker deployed with all public vars/server secrets set, Storage bucket provisioned, and the Workers domain added to Firebase Auth authorized domains (Firebase stays on Spark).
 4. Real authorized submission connector configured if `authorized_api` mode is enabled; otherwise keep assisted mode only.
 5. Deployment performed through the documented pipeline and post-deploy smoke tests passed.
 

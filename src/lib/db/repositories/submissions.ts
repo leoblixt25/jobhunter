@@ -1,16 +1,24 @@
 import "server-only";
 
-import { randomUUID } from "node:crypto";
-import { query, transaction } from "@/lib/db/client";
 import { AppError } from "@/lib/errors";
+import {
+  appendAuditEvent,
+  deterministicId,
+  getGlobalRow,
+  getRow,
+  listRows,
+  newId,
+  nowIso,
+  saveRow,
+  withTransaction,
+  type Row,
+} from "@/lib/db/firestore";
 import {
   applicationStatusForSubmissionStatus,
   assertApplicationTransition,
 } from "@/lib/submissions/state-machine";
 import type { ApplicationStatus, SubmissionStatus } from "@/lib/submissions/types";
 import type { ArtifactType, SubmissionSettingsInput } from "@/lib/validation/submission";
-
-type Row = Record<string, unknown>;
 
 export type ApplicationRecord = {
   id: string;
@@ -249,55 +257,59 @@ function toSettings(row: Row): SubmissionSettingsRecord {
   };
 }
 
-const APPLICATION_SELECT = `
-  SELECT a.*, j.title AS job_title, j.employer AS job_employer, j.application_url
-  FROM applications a
-  JOIN jobs j ON j.id = a.job_id AND j.user_id = a.user_id
-`;
-
 export async function getOrCreateApplication(input: {
   userId: string;
   jobId: string;
   baseDocumentId?: string;
   notes?: string;
 }): Promise<ApplicationRecord> {
-  const { rows } = await query<Row>(
-    `INSERT INTO applications (id, user_id, job_id, status, base_document_id, notes)
-     VALUES ($1,$2,$3,'draft',$4,$5)
-     ON CONFLICT (user_id, job_id) DO UPDATE SET
-       base_document_id = COALESCE(EXCLUDED.base_document_id, applications.base_document_id),
-       notes = COALESCE(EXCLUDED.notes, applications.notes),
-       updated_at = now()
-     RETURNING *`,
-    [
-      randomUUID(),
-      input.userId,
-      input.jobId,
-      input.baseDocumentId ?? null,
-      input.notes?.trim() || null,
-    ],
-  );
-  return toApplication(rows[0]);
+  const id = deterministicId("application", input.userId, input.jobId);
+  const existing = await getRow(input.userId, "applications", id);
+  const row = await saveRow(input.userId, "applications", id, {
+    ...(existing ?? {}),
+    id,
+    user_id: input.userId,
+    job_id: input.jobId,
+    status: existing?.status ?? "draft",
+    base_document_id: input.baseDocumentId ?? existing?.base_document_id ?? null,
+    match_id: existing?.match_id ?? null,
+    notes: input.notes?.trim() || existing?.notes || null,
+    approved_package_hash: existing?.approved_package_hash ?? null,
+    submitted_at: existing?.submitted_at ?? null,
+  });
+  return toApplication(row);
 }
 
 export async function getApplication(
   userId: string,
   applicationId: string,
 ): Promise<ApplicationRecord> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM applications WHERE id = $1 AND user_id = $2`,
-    [applicationId, userId],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Application not found.");
-  return toApplication(rows[0]);
+  const row = await getRow(userId, "applications", applicationId);
+  if (!row || String(row.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Application not found.");
+  }
+  return toApplication(row);
 }
 
 export async function listApplications(userId: string): Promise<ApplicationSummary[]> {
-  const { rows } = await query<Row>(
-    `${APPLICATION_SELECT} WHERE a.user_id = $1 ORDER BY a.updated_at DESC`,
-    [userId],
-  );
-  return rows.map(toApplicationSummary);
+  const applications = await listRows(userId, "applications", {
+    orderBy: "updated_at",
+    direction: "desc",
+  });
+  const jobs = await listRows(userId, "jobs");
+  const jobsById = new Map(jobs.map((job) => [String(job.id), job]));
+
+  return applications
+    .filter((application) => String(application.user_id) === userId)
+    .map((application) => {
+      const job = jobsById.get(String(application.job_id));
+      return toApplicationSummary({
+        ...application,
+        job_title: job?.title ?? "",
+        job_employer: job?.employer ?? "",
+        application_url: job?.application_url ?? "",
+      });
+    });
 }
 
 export async function updateApplicationStatus(input: {
@@ -314,42 +326,42 @@ export async function updateApplicationStatus(input: {
   for (const from of fromStates) {
     assertApplicationTransition(from, input.to);
   }
-  return transaction(async (client) => {
-    const { rows } = await client.query<Row>(
-      `UPDATE applications
-       SET status = $3,
-           approved_package_hash = CASE WHEN $4::boolean THEN $5 ELSE approved_package_hash END,
-           submitted_at = CASE WHEN $6::boolean THEN $7 ELSE submitted_at END,
-           updated_at = now()
-       WHERE id = $1 AND user_id = $2 AND status = ANY($8::text[])
-       RETURNING *`,
-      [
-        input.applicationId,
-        input.userId,
-        input.to,
-        input.approvedPackageHash !== undefined,
-        input.approvedPackageHash ?? null,
-        input.submittedAt !== undefined,
-        input.submittedAt ?? null,
-        fromStates,
-      ],
-    );
-    if (!rows[0]) {
+
+  return withTransaction(async (tx) => {
+    const existing = await tx.get(input.userId, "applications", input.applicationId);
+    if (
+      !existing ||
+      String(existing.user_id) !== input.userId ||
+      !fromStates.includes(String(existing.status) as ApplicationStatus)
+    ) {
       throw new AppError("CONFLICT", "Application state changed. Reload and retry.");
     }
+
+    const now = nowIso();
+    const updated: Row = {
+      ...existing,
+      status: input.to,
+      approved_package_hash:
+        input.approvedPackageHash !== undefined
+          ? input.approvedPackageHash
+          : (existing.approved_package_hash ?? null),
+      submitted_at:
+        input.submittedAt !== undefined
+          ? input.submittedAt
+            ? input.submittedAt.toISOString()
+            : null
+          : (existing.submitted_at ?? null),
+      updated_at: now,
+    };
+
+    tx.set(input.userId, "applications", input.applicationId, updated);
     if (input.auditEvent) {
-      await client.query(
-        `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-         VALUES ($1,$2,'application',$3,$4::jsonb)`,
-        [
-          input.userId,
-          input.auditEvent,
-          input.applicationId,
-          JSON.stringify(input.auditPayload ?? { from: input.from, to: input.to }),
-        ],
-      );
+      tx.logAudit(input.userId, input.auditEvent, "application", {
+        entityId: input.applicationId,
+        ...(input.auditPayload ?? { from: input.from, to: input.to }),
+      });
     }
-    return toApplication(rows[0]);
+    return toApplication(updated);
   });
 }
 
@@ -363,64 +375,58 @@ export async function createArtifactVersion(input: {
   metadata?: Record<string, unknown>;
   storageRef?: string;
 }): Promise<ApplicationArtifactRecord> {
-  return transaction(async (client) => {
-    const existing = await client.query<Row>(
-      `SELECT * FROM application_artifacts
-       WHERE user_id = $1 AND application_id = $2 AND artifact_type = $3
-         AND source_id = $4 AND version = $5
-       FOR UPDATE`,
-      [
-        input.userId,
-        input.applicationId,
-        input.artifactType,
-        input.sourceId,
-        input.version,
-      ],
+  return withTransaction(async (tx) => {
+    const artifactId = deterministicId(
+      "artifact",
+      input.userId,
+      input.applicationId,
+      input.artifactType,
+      input.sourceId,
+      input.version,
     );
-    const row = existing.rows[0];
-    if (row) {
-      if (String(row.content_hash) !== input.contentHash) {
+    const existing = await tx.get(input.userId, "applicationArtifacts", artifactId);
+
+    if (existing) {
+      if (String(existing.content_hash) !== input.contentHash) {
         throw new AppError(
           "CONFLICT",
           "An approved artifact version cannot be changed. Create a new version instead.",
         );
       }
-      if (row.status === "approved") return toArtifact(row);
-      const { rows } = await client.query<Row>(
-        `UPDATE application_artifacts SET updated_at = now() WHERE id = $1 RETURNING *`,
-        [row.id],
-      );
-      return toArtifact(rows[0]);
+      if (existing.status === "approved") return toArtifact(existing);
+
+      const updated: Row = {
+        ...existing,
+        updated_at: nowIso(),
+      };
+      tx.set(input.userId, "applicationArtifacts", artifactId, updated);
+      return toArtifact(updated);
     }
 
-    const { rows } = await client.query<Row>(
-      `INSERT INTO application_artifacts (
-         id, user_id, application_id, artifact_type, source_id, version,
-         content_hash, storage_ref, metadata
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
-       RETURNING *`,
-      [
-        randomUUID(),
-        input.userId,
-        input.applicationId,
-        input.artifactType,
-        input.sourceId,
-        input.version,
-        input.contentHash,
-        input.storageRef ?? null,
-        JSON.stringify(input.metadata ?? {}),
-      ],
-    );
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-       VALUES ($1,'application.artifact_created','application_artifact',$2,$3::jsonb)`,
-      [
-        input.userId,
-        rows[0].id,
-        JSON.stringify({ artifactType: input.artifactType, version: input.version }),
-      ],
-    );
-    return toArtifact(rows[0]);
+    const now = nowIso();
+    const row: Row = {
+      id: artifactId,
+      user_id: input.userId,
+      application_id: input.applicationId,
+      artifact_type: input.artifactType,
+      source_id: input.sourceId,
+      version: input.version,
+      status: "draft",
+      content_hash: input.contentHash,
+      storage_ref: input.storageRef ?? null,
+      metadata: input.metadata ?? {},
+      approved_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+
+    tx.set(input.userId, "applicationArtifacts", artifactId, row);
+    tx.logAudit(input.userId, "application.artifact_created", "application_artifact", {
+      entityId: artifactId,
+      artifactType: input.artifactType,
+      version: input.version,
+    });
+    return toArtifact(row);
   });
 }
 
@@ -429,13 +435,18 @@ export async function listArtifacts(
   applicationId: string,
   status?: ApplicationArtifactRecord["status"],
 ): Promise<ApplicationArtifactRecord[]> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM application_artifacts
-      WHERE user_id = $1 AND application_id = $2 AND ($3::text IS NULL OR status = $3)
-      ORDER BY artifact_type, version DESC`,
-    [userId, applicationId, status ?? null],
-  );
-  return rows.map(toArtifact);
+  const rows = await listRows(userId, "applicationArtifacts", {
+    where: { application_id: applicationId, ...(status ? { status } : {}) },
+  });
+  return rows
+    .sort((a, b) => {
+      const typeCmp = String(a.artifact_type ?? "").localeCompare(
+        String(b.artifact_type ?? ""),
+      );
+      if (typeCmp !== 0) return typeCmp;
+      return Number(b.version ?? 0) - Number(a.version ?? 0);
+    })
+    .map(toArtifact);
 }
 
 export async function approveArtifacts(input: {
@@ -444,27 +455,38 @@ export async function approveArtifacts(input: {
   artifactIds: string[];
   packageHash: string;
 }): Promise<ApplicationArtifactRecord[]> {
-  return transaction(async (client) => {
-    const { rows } = await client.query<Row>(
-      `UPDATE application_artifacts
-       SET status = 'approved', approved_at = now(), updated_at = now()
-       WHERE user_id = $1 AND application_id = $2 AND id = ANY($3::uuid[])
-       RETURNING *`,
-      [input.userId, input.applicationId, input.artifactIds],
-    );
-    if (rows.length !== input.artifactIds.length) {
-      throw new AppError("NOT_FOUND", "An artifact could not be approved.");
+  return withTransaction(async (tx) => {
+    const existingRows: Row[] = [];
+    for (const artifactId of input.artifactIds) {
+      const row = await tx.get(input.userId, "applicationArtifacts", artifactId);
+      if (
+        !row ||
+        String(row.user_id) !== input.userId ||
+        String(row.application_id) !== input.applicationId
+      ) {
+        throw new AppError("NOT_FOUND", "An artifact could not be approved.");
+      }
+      existingRows.push(row);
     }
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-       VALUES ($1,'application.artifacts_approved','application',$2,$3::jsonb)`,
-      [
-        input.userId,
-        input.applicationId,
-        JSON.stringify({ count: rows.length, packageHash: input.packageHash }),
-      ],
-    );
-    return rows.map(toArtifact);
+
+    const now = nowIso();
+    const approvedRows: Row[] = existingRows.map((row) => ({
+      ...row,
+      status: "approved",
+      approved_at: now,
+      updated_at: now,
+    }));
+
+    for (const row of approvedRows) {
+      tx.set(input.userId, "applicationArtifacts", String(row.id), row);
+    }
+    tx.logAudit(input.userId, "application.artifacts_approved", "application", {
+      entityId: input.applicationId,
+      count: approvedRows.length,
+      packageHash: input.packageHash,
+    });
+
+    return approvedRows.map(toArtifact);
   });
 }
 
@@ -479,41 +501,32 @@ export async function createApproval(input: {
   legalAttestationHash?: string | null;
   notes?: string;
 }): Promise<ApplicationApprovalRecord> {
-  return transaction(async (client) => {
-    const { rows } = await client.query<Row>(
-      `INSERT INTO application_approvals (
-         id, user_id, application_id, approval_type, artifact_hash, package_hash,
-         auto_approval, legal_attestation_confirmed_at, legal_attestation_hash, notes
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-       RETURNING *`,
-      [
-        randomUUID(),
-        input.userId,
-        input.applicationId,
-        input.approvalType,
-        input.artifactHash,
-        input.packageHash,
-        input.autoApproval ?? false,
-        input.legalAttestationConfirmedAt ?? null,
-        input.legalAttestationHash ?? null,
-        input.notes?.trim() || null,
-      ],
-    );
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-       VALUES ($1,'application.approved','application',$2,$3::jsonb)`,
-      [
-        input.userId,
-        input.applicationId,
-        JSON.stringify({
-          approvalType: input.approvalType,
-          packageHash: input.packageHash,
-          autoApproval: input.autoApproval ?? false,
-        }),
-      ],
-    );
-    return toApproval(rows[0]);
+  const now = nowIso();
+  const row: Row = {
+    id: newId(),
+    user_id: input.userId,
+    application_id: input.applicationId,
+    approval_type: input.approvalType,
+    artifact_hash: input.artifactHash,
+    package_hash: input.packageHash,
+    auto_approval: input.autoApproval ?? false,
+    legal_attestation_confirmed_at: input.legalAttestationConfirmedAt
+      ? input.legalAttestationConfirmedAt.toISOString()
+      : null,
+    legal_attestation_hash: input.legalAttestationHash ?? null,
+    notes: input.notes?.trim() || null,
+    created_at: now,
+    updated_at: now,
+  };
+
+  const saved = await saveRow(input.userId, "applicationApprovals", String(row.id), row);
+  await appendAuditEvent(input.userId, "application.approved", "application", {
+    entityId: input.applicationId,
+    approvalType: input.approvalType,
+    packageHash: input.packageHash,
+    autoApproval: input.autoApproval ?? false,
   });
+  return toApproval(saved);
 }
 
 export async function getLatestApproval(input: {
@@ -522,27 +535,24 @@ export async function getLatestApproval(input: {
   approvalType: ApplicationApprovalRecord["approvalType"];
   packageHash?: string;
 }): Promise<ApplicationApprovalRecord | null> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM application_approvals
-      WHERE user_id = $1 AND application_id = $2 AND approval_type = $3
-        AND ($4::text IS NULL OR package_hash = $4)
-      ORDER BY created_at DESC LIMIT 1`,
-    [input.userId, input.applicationId, input.approvalType, input.packageHash ?? null],
-  );
+  const rows = await listRows(input.userId, "applicationApprovals", {
+    where: {
+      application_id: input.applicationId,
+      approval_type: input.approvalType,
+      ...(input.packageHash ? { package_hash: input.packageHash } : {}),
+    },
+    orderBy: "created_at",
+    direction: "desc",
+    limit: 1,
+  });
   return rows[0] ? toApproval(rows[0]) : null;
 }
 
 export async function getSubmissionSettings(
   userId: string,
 ): Promise<SubmissionSettingsRecord> {
-  const { rows } = await query<Row>(
-    `SELECT user_id, approval_mode, auto_submit_enabled,
-            auto_submit_requires_individual_confirmation, auto_submit_max_per_day,
-            default_cv_document_id
-     FROM user_preferences WHERE user_id = $1`,
-    [userId],
-  );
-  if (!rows[0]) {
+  const row = await getRow(userId, "preferences", userId);
+  if (!row) {
     return {
       userId,
       approvalMode: "manual",
@@ -552,80 +562,89 @@ export async function getSubmissionSettings(
       defaultCvDocumentId: null,
     };
   }
-  return toSettings(rows[0]);
+  return toSettings(row);
 }
 
 export async function updateSubmissionSettings(
   userId: string,
   input: SubmissionSettingsInput,
 ): Promise<SubmissionSettingsRecord> {
-  return transaction(async (client) => {
-    const { rows } = await client.query<Row>(
-      `UPDATE user_preferences SET
-         approval_mode = $2, auto_submit_enabled = $3,
-         auto_submit_requires_individual_confirmation = $4,
-         auto_submit_max_per_day = $5, updated_at = now()
-       WHERE user_id = $1
-       RETURNING user_id, approval_mode, auto_submit_enabled,
-                 auto_submit_requires_individual_confirmation,
-                 auto_submit_max_per_day, default_cv_document_id`,
-      [
-        userId,
-        input.approvalMode,
-        input.autoSubmitEnabled,
+  return withTransaction(async (tx) => {
+    const existing = await tx.get(userId, "preferences", userId);
+    if (!existing) throw new AppError("NOT_FOUND", "Preferences not found.");
+
+    const updated: Row = {
+      ...existing,
+      user_id: userId,
+      approval_mode: input.approvalMode,
+      auto_submit_enabled: input.autoSubmitEnabled,
+      auto_submit_requires_individual_confirmation:
         input.autoSubmitRequiresIndividualConfirmation,
-        input.autoSubmitMaxPerDay,
-      ],
-    );
-    if (!rows[0]) throw new AppError("NOT_FOUND", "Preferences not found.");
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, payload)
-       VALUES ($1,'submission_settings.updated','user_preferences',$2::jsonb)`,
-      [
-        userId,
-        JSON.stringify({
-          approvalMode: input.approvalMode,
-          autoSubmitEnabled: input.autoSubmitEnabled,
-          autoSubmitMaxPerDay: input.autoSubmitMaxPerDay,
-        }),
-      ],
-    );
-    return toSettings(rows[0]);
+      auto_submit_max_per_day: input.autoSubmitMaxPerDay,
+      updated_at: nowIso(),
+    };
+
+    tx.set(userId, "preferences", userId, updated);
+    tx.logAudit(userId, "submission_settings.updated", "user_preferences", {
+      approvalMode: input.approvalMode,
+      autoSubmitEnabled: input.autoSubmitEnabled,
+      autoSubmitMaxPerDay: input.autoSubmitMaxPerDay,
+    });
+
+    return toSettings(updated);
   });
+}
+
+async function findSubmissionByIdempotencyKeyInTx(
+  tx: {
+    getGlobal: (
+      collection: "users" | "auditEvents" | "automationLocks",
+      id: string,
+    ) => Promise<Row | null>;
+  },
+  idempotencyKey: string,
+): Promise<Row | null> {
+  return tx.getGlobal(
+    "automationLocks",
+    deterministicId("submission_idempotency", idempotencyKey),
+  );
 }
 
 export async function findSubmissionByIdempotencyKey(
   idempotencyKey: string,
 ): Promise<SubmissionRecord | null> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM submissions WHERE idempotency_key = $1`,
-    [idempotencyKey],
+  const pointer = await getGlobalRow(
+    "automationLocks",
+    deterministicId("submission_idempotency", idempotencyKey),
   );
-  return rows[0] ? toSubmission(rows[0]) : null;
+  if (!pointer) return null;
+  const userId = asString(pointer.user_id);
+  const submissionId = asString(pointer.submission_id);
+  if (!userId || !submissionId) return null;
+  const row = await getRow(userId, "submissions", submissionId);
+  return row ? toSubmission(row) : null;
 }
 
 export async function getSubmission(
   userId: string,
   submissionId: string,
 ): Promise<SubmissionRecord> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM submissions WHERE id = $1 AND user_id = $2`,
-    [submissionId, userId],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Submission not found.");
-  return toSubmission(rows[0]);
+  const row = await getRow(userId, "submissions", submissionId);
+  if (!row || String(row.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Submission not found.");
+  }
+  return toSubmission(row);
 }
 
 export async function listSubmissions(
   userId: string,
   applicationId?: string,
 ): Promise<SubmissionRecord[]> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM submissions
-      WHERE user_id = $1 AND ($2::uuid IS NULL OR application_id = $2)
-      ORDER BY created_at DESC`,
-    [userId, applicationId ?? null],
-  );
+  const rows = await listRows(userId, "submissions", {
+    where: applicationId ? { application_id: applicationId } : undefined,
+    orderBy: "created_at",
+    direction: "desc",
+  });
   return rows.map(toSubmission);
 }
 
@@ -642,56 +661,69 @@ export async function createSubmissionRecord(input: {
   destinationUrl: string;
   legalAttestationConfirmationCount: number;
 }): Promise<SubmissionRecord> {
-  return transaction(async (client) => {
-    const { rows } = await client.query<Row>(
-      `INSERT INTO submissions (
-         id, user_id, application_id, job_id, provider_key, connector_id, mode,
-         status, idempotency_key, approved_package_hash, payload_snapshot,
-         destination_url, legal_attestation_confirmation_count
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,'queued',$8,$9,$10::jsonb,$11,$12)
-       ON CONFLICT (idempotency_key) DO NOTHING
-       RETURNING *`,
-      [
-        randomUUID(),
-        input.userId,
-        input.applicationId,
-        input.jobId,
-        input.providerKey,
-        input.connectorId,
-        input.mode,
-        input.idempotencyKey,
-        input.approvedPackageHash,
-        JSON.stringify(input.payloadSnapshot),
-        input.destinationUrl,
-        input.legalAttestationConfirmationCount,
-      ],
-    );
-    if (rows[0]) {
-      await client.query(
-        `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-         VALUES ($1,'submission.queued','submission',$2,$3::jsonb)`,
-        [
-          input.userId,
-          rows[0].id,
-          JSON.stringify({
-            providerKey: input.providerKey,
-            mode: input.mode,
-            idempotencyKey: input.idempotencyKey,
-          }),
-        ],
-      );
-      return toSubmission(rows[0]);
+  return withTransaction(async (tx) => {
+    const pointerId = deterministicId("submission_idempotency", input.idempotencyKey);
+    const pointer = await findSubmissionByIdempotencyKeyInTx(tx, input.idempotencyKey);
+
+    if (pointer) {
+      const existingId = asString(pointer.submission_id);
+      const existingUserId = asString(pointer.user_id);
+      if (!existingId || !existingUserId) {
+        throw new AppError("CONFLICT", "Idempotency key belongs to another submission.");
+      }
+      if (existingUserId !== input.userId) {
+        throw new AppError("CONFLICT", "Idempotency key belongs to another submission.");
+      }
+      const existing = await tx.get(input.userId, "submissions", existingId);
+      if (!existing) {
+        throw new AppError("CONFLICT", "Idempotency key belongs to another submission.");
+      }
+      return toSubmission(existing);
     }
 
-    const existingResult = await client.query<Row>(
-      `SELECT * FROM submissions WHERE idempotency_key = $1`,
-      [input.idempotencyKey],
-    );
-    const existing = existingResult.rows[0] ? toSubmission(existingResult.rows[0]) : null;
-    if (!existing || existing.userId !== input.userId) {
-      throw new AppError("CONFLICT", "Idempotency key belongs to another submission.");
-    }
-    return existing;
+    const now = nowIso();
+    const id = newId();
+    const row: Row = {
+      id,
+      user_id: input.userId,
+      application_id: input.applicationId,
+      job_id: input.jobId,
+      provider_key: input.providerKey,
+      connector_id: input.connectorId,
+      mode: input.mode,
+      status: "queued",
+      idempotency_key: input.idempotencyKey,
+      approved_package_hash: input.approvedPackageHash,
+      payload_snapshot: input.payloadSnapshot,
+      destination_url: input.destinationUrl,
+      external_submission_id: null,
+      submitted_at: null,
+      failure_code: null,
+      failure_message: null,
+      attempt_count: 0,
+      next_attempt_at: null,
+      legal_attestation_confirmation_count: input.legalAttestationConfirmationCount,
+      created_at: now,
+      updated_at: now,
+    };
+
+    tx.setGlobal("automationLocks", pointerId, {
+      id: pointerId,
+      kind: "submission_idempotency",
+      idempotency_key: input.idempotencyKey,
+      user_id: input.userId,
+      submission_id: id,
+      created_at: now,
+      updated_at: now,
+    });
+    tx.set(input.userId, "submissions", id, row);
+    tx.logAudit(input.userId, "submission.queued", "submission", {
+      entityId: id,
+      providerKey: input.providerKey,
+      mode: input.mode,
+      idempotencyKey: input.idempotencyKey,
+    });
+    return toSubmission(row);
   });
 }
 
@@ -699,60 +731,82 @@ export async function countSubmissionsSince(
   userId: string,
   since: Date,
 ): Promise<number> {
-  const { rows } = await query<Row>(
-    `SELECT count(*)::int AS count FROM submissions WHERE user_id = $1 AND created_at >= $2`,
-    [userId, since],
-  );
-  return Number(rows[0]?.count ?? 0);
+  const rows = await listRows(userId, "submissions");
+  const sinceMs = since.getTime();
+  return rows.filter((row) => {
+    const createdAt = new Date(String(row.created_at ?? 0)).getTime();
+    return Number.isFinite(createdAt) && createdAt >= sinceMs;
+  }).length;
 }
 
 export async function startSubmissionAttempt(
   userId: string,
   submissionId: string,
 ): Promise<{ submission: SubmissionRecord; attempt: SubmissionAttemptRecord }> {
-  return transaction(async (client) => {
-    const { rows } = await client.query<Row>(
-      `UPDATE submissions
-       SET status = 'in_progress', attempt_count = attempt_count + 1, updated_at = now()
-       WHERE id = $1 AND user_id = $2 AND status IN ('queued','failed')
-       RETURNING *`,
-      [submissionId, userId],
-    );
-    if (!rows[0]) {
+  return withTransaction(async (tx) => {
+    const existing = await tx.get(userId, "submissions", submissionId);
+    if (
+      !existing ||
+      String(existing.user_id) !== userId ||
+      !["queued", "failed"].includes(String(existing.status))
+    ) {
       throw new AppError("CONFLICT", "Submission is not ready for an attempt.");
     }
-    const submission = toSubmission(rows[0]);
-    const attemptRow = await client.query<Row>(
-      `INSERT INTO submission_attempts (
-         id, user_id, submission_id, attempt_no, status, idempotency_key, request_summary
-       ) VALUES ($1,$2,$3,$4,'started',$5,$6::jsonb)
-       RETURNING *`,
-      [
-        randomUUID(),
-        userId,
-        submissionId,
-        submission.attemptCount,
-        submission.idempotencyKey,
-        JSON.stringify({
-          providerKey: submission.providerKey,
-          mode: submission.mode,
-          attemptNo: submission.attemptCount,
-        }),
-      ],
-    );
-    await client.query(
-      `UPDATE applications
-       SET status = 'submission_pending', updated_at = now()
-       WHERE id = $1 AND user_id = $2
-         AND status IN ('approved','submission_failed','submission_pending')`,
-      [submission.applicationId, userId],
-    );
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-       VALUES ($1,'submission.attempt_started','submission',$2,$3::jsonb)`,
-      [userId, submissionId, JSON.stringify({ attemptNo: submission.attemptCount })],
-    );
-    return { submission, attempt: toAttempt(attemptRow.rows[0]) };
+
+    const now = nowIso();
+    const attemptCount = Number(existing.attempt_count ?? 0) + 1;
+    const submissionRow: Row = {
+      ...existing,
+      status: "in_progress",
+      attempt_count: attemptCount,
+      updated_at: now,
+    };
+    const submission = toSubmission(submissionRow);
+
+    const application = await tx.get(userId, "applications", submission.applicationId);
+    const attemptId = newId();
+    const attemptRow: Row = {
+      id: attemptId,
+      user_id: userId,
+      submission_id: submissionId,
+      attempt_no: attemptCount,
+      status: "started",
+      idempotency_key: submission.idempotencyKey,
+      request_summary: {
+        providerKey: submission.providerKey,
+        mode: submission.mode,
+        attemptNo: attemptCount,
+      },
+      response_payload: {},
+      error_code: null,
+      error_message: null,
+      started_at: now,
+      finished_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+
+    // Writes after reads.
+    tx.set(userId, "submissions", submissionId, submissionRow);
+    tx.set(userId, "submissionAttempts", attemptId, attemptRow);
+    if (
+      application &&
+      ["approved", "submission_failed", "submission_pending"].includes(
+        String(application.status),
+      )
+    ) {
+      tx.set(userId, "applications", submission.applicationId, {
+        ...application,
+        status: "submission_pending",
+        updated_at: now,
+      });
+    }
+    tx.logAudit(userId, "submission.attempt_started", "submission", {
+      entityId: submissionId,
+      attemptNo: attemptCount,
+    });
+
+    return { submission, attempt: toAttempt(attemptRow) };
   });
 }
 
@@ -767,79 +821,73 @@ export async function completeSubmissionAttempt(input: {
   errorMessage?: string | null;
   nextAttemptAt?: Date | null;
 }): Promise<SubmissionRecord> {
-  return transaction(async (client) => {
+  return withTransaction(async (tx) => {
     const attemptStatus =
       input.status === "failed"
         ? "failed"
         : input.status === "cancelled"
           ? "cancelled"
           : "succeeded";
-    const attemptResult = await client.query<Row>(
-      `UPDATE submission_attempts
-       SET status = $4, response_payload = $5::jsonb, error_code = $6,
-           error_message = $7, finished_at = now()
-       WHERE user_id = $1 AND submission_id = $2 AND attempt_no = $3
-         AND status = 'started'
-       RETURNING *`,
-      [
-        input.userId,
-        input.submissionId,
-        input.attemptNo,
-        attemptStatus,
-        JSON.stringify(input.responseMetadata ?? {}),
-        input.errorCode ?? null,
-        input.errorMessage ?? null,
-      ],
-    );
-    if (!attemptResult.rows[0]) {
+
+    const submission = await tx.get(input.userId, "submissions", input.submissionId);
+    if (!submission || String(submission.user_id) !== input.userId) {
+      throw new AppError("NOT_FOUND", "Submission not found.");
+    }
+
+    const attempts = await tx.list(input.userId, "submissionAttempts", {
+      where: { submission_id: input.submissionId, attempt_no: input.attemptNo },
+    });
+    const attempt = attempts[0];
+    if (!attempt || attempt.status !== "started") {
       throw new AppError("CONFLICT", "Attempt is not active.");
     }
 
-    const submissionResult = await client.query<Row>(
-      `UPDATE submissions
-       SET status = $3,
-           external_submission_id = CASE WHEN $4::boolean THEN $5 ELSE external_submission_id END,
-           submitted_at = CASE WHEN $6::boolean THEN now() ELSE submitted_at END,
-           failure_code = $7, failure_message = $8,
-            next_attempt_at = $9, updated_at = now()
-       WHERE id = $1 AND user_id = $2
-       RETURNING *`,
-      [
-        input.submissionId,
-        input.userId,
-        input.status,
-        Boolean(input.externalSubmissionId),
-        input.externalSubmissionId ?? null,
-        input.status === "submitted",
-        input.status === "failed" ? (input.errorCode ?? "UNKNOWN_ERROR") : null,
-        input.status === "failed" ? (input.errorMessage ?? "Submission failed.") : null,
-        input.nextAttemptAt ?? null,
-      ],
+    const application = await tx.get(
+      input.userId,
+      "applications",
+      String(submission.application_id),
     );
-    if (!submissionResult.rows[0]) {
-      throw new AppError("NOT_FOUND", "Submission not found.");
-    }
-    const submission = toSubmission(submissionResult.rows[0]);
-    const applicationStatus = applicationStatusForSubmissionStatus(input.status);
-    assertApplicationTransition("submission_pending", applicationStatus);
-
-    const applicationResult = await client.query<Row>(
-      `UPDATE applications
-       SET status = $3,
-           submitted_at = CASE WHEN $4::boolean THEN now() ELSE submitted_at END,
-           updated_at = now()
-       WHERE id = $1 AND user_id = $2 AND status = 'submission_pending'
-       RETURNING *`,
-      [
-        submission.applicationId,
-        input.userId,
-        applicationStatus,
-        input.status === "submitted",
-      ],
-    );
-    if (!applicationResult.rows[0]) {
+    if (!application || String(application.status) !== "submission_pending") {
       throw new AppError("CONFLICT", "Application state changed. Reload and retry.");
     }
+
+    const applicationStatus = applicationStatusForSubmissionStatus(input.status);
+    assertApplicationTransition("submission_pending", applicationStatus);
+    const now = nowIso();
+
+    const updatedAttempt: Row = {
+      ...attempt,
+      status: attemptStatus,
+      response_payload: input.responseMetadata ?? {},
+      error_code: input.errorCode ?? null,
+      error_message: input.errorMessage ?? null,
+      finished_at: now,
+      updated_at: now,
+    };
+
+    const updatedSubmission: Row = {
+      ...submission,
+      status: input.status,
+      external_submission_id: input.externalSubmissionId
+        ? input.externalSubmissionId
+        : (submission.external_submission_id ?? null),
+      submitted_at:
+        input.status === "submitted" ? now : (submission.submitted_at ?? null),
+      failure_code:
+        input.status === "failed" ? (input.errorCode ?? "UNKNOWN_ERROR") : null,
+      failure_message:
+        input.status === "failed" ? (input.errorMessage ?? "Submission failed.") : null,
+      next_attempt_at: input.nextAttemptAt ? input.nextAttemptAt.toISOString() : null,
+      updated_at: now,
+    };
+
+    const updatedApplication: Row = {
+      ...application,
+      status: applicationStatus,
+      submitted_at:
+        input.status === "submitted" ? now : (application.submitted_at ?? null),
+      updated_at: now,
+    };
 
     const eventType =
       input.status === "submitted"
@@ -849,22 +897,24 @@ export async function completeSubmissionAttempt(input: {
           : input.status === "needs_user_action"
             ? "submission.needs_user_action"
             : "submission.cancelled";
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-       VALUES ($1,$2,'submission',$3,$4::jsonb)`,
-      [
-        input.userId,
-        eventType,
-        input.submissionId,
-        JSON.stringify({
-          attemptNo: input.attemptNo,
-          status: input.status,
-          errorCode: input.errorCode ?? null,
-          externalSubmissionId: input.externalSubmissionId ?? null,
-        }),
-      ],
+
+    tx.set(input.userId, "submissionAttempts", String(attempt.id), updatedAttempt);
+    tx.set(input.userId, "submissions", input.submissionId, updatedSubmission);
+    tx.set(
+      input.userId,
+      "applications",
+      String(submission.application_id),
+      updatedApplication,
     );
-    return submission;
+    tx.logAudit(input.userId, eventType, "submission", {
+      entityId: input.submissionId,
+      attemptNo: input.attemptNo,
+      status: input.status,
+      errorCode: input.errorCode ?? null,
+      externalSubmissionId: input.externalSubmissionId ?? null,
+    });
+
+    return toSubmission(updatedSubmission);
   });
 }
 
@@ -872,30 +922,45 @@ export async function queueSubmissionRetry(
   userId: string,
   submissionId: string,
 ): Promise<SubmissionRecord> {
-  return transaction(async (client) => {
-    const { rows } = await client.query<Row>(
-      `UPDATE submissions
-       SET status = 'queued', next_attempt_at = now(), failure_code = NULL,
-           failure_message = NULL, updated_at = now()
-       WHERE id = $1 AND user_id = $2 AND status = 'failed'
-       RETURNING *`,
-      [submissionId, userId],
-    );
-    if (!rows[0])
+  return withTransaction(async (tx) => {
+    const existing = await tx.get(userId, "submissions", submissionId);
+    if (
+      !existing ||
+      String(existing.user_id) !== userId ||
+      existing.status !== "failed"
+    ) {
       throw new AppError("CONFLICT", "Only failed submissions can be retried.");
-    const submission = toSubmission(rows[0]);
-    await client.query(
-      `UPDATE applications
-       SET status = 'submission_pending', updated_at = now()
-       WHERE id = $1 AND user_id = $2 AND status = 'submission_failed'`,
-      [submission.applicationId, userId],
+    }
+
+    const now = nowIso();
+    const updatedSubmission: Row = {
+      ...existing,
+      status: "queued",
+      next_attempt_at: now,
+      failure_code: null,
+      failure_message: null,
+      updated_at: now,
+    };
+    const application = await tx.get(
+      userId,
+      "applications",
+      String(existing.application_id),
     );
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-       VALUES ($1,'submission.retry_queued','submission',$2,$3::jsonb)`,
-      [userId, submissionId, JSON.stringify({ attemptCount: submission.attemptCount })],
-    );
-    return submission;
+
+    tx.set(userId, "submissions", submissionId, updatedSubmission);
+    if (application && application.status === "submission_failed") {
+      tx.set(userId, "applications", String(existing.application_id), {
+        ...application,
+        status: "submission_pending",
+        updated_at: now,
+      });
+    }
+    tx.logAudit(userId, "submission.retry_queued", "submission", {
+      entityId: submissionId,
+      attemptCount: Number(existing.attempt_count ?? 0),
+    });
+
+    return toSubmission(updatedSubmission);
   });
 }
 
@@ -903,28 +968,50 @@ export async function cancelSubmissionRecord(
   userId: string,
   submissionId: string,
 ): Promise<SubmissionRecord> {
-  return transaction(async (client) => {
-    const { rows } = await client.query<Row>(
-      `UPDATE submissions SET status = 'cancelled', updated_at = now()
-       WHERE id = $1 AND user_id = $2
-         AND status IN ('queued','failed','needs_user_action')
-       RETURNING *`,
-      [submissionId, userId],
+  return withTransaction(async (tx) => {
+    const existing = await tx.get(userId, "submissions", submissionId);
+    if (
+      !existing ||
+      String(existing.user_id) !== userId ||
+      !["queued", "failed", "needs_user_action"].includes(String(existing.status))
+    ) {
+      throw new AppError("CONFLICT", "This submission cannot be cancelled.");
+    }
+
+    const now = nowIso();
+    const updatedSubmission: Row = {
+      ...existing,
+      status: "cancelled",
+      updated_at: now,
+    };
+    const application = await tx.get(
+      userId,
+      "applications",
+      String(existing.application_id),
     );
-    if (!rows[0]) throw new AppError("CONFLICT", "This submission cannot be cancelled.");
-    const submission = toSubmission(rows[0]);
-    await client.query(
-      `UPDATE applications SET status = 'closed', updated_at = now()
-       WHERE id = $1 AND user_id = $2
-         AND status IN ('approved','submission_pending','submission_failed','needs_user_action')`,
-      [submission.applicationId, userId],
-    );
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-       VALUES ($1,'submission.cancelled','submission',$2,$3::jsonb)`,
-      [userId, submissionId, JSON.stringify({ status: "cancelled" })],
-    );
-    return submission;
+
+    tx.set(userId, "submissions", submissionId, updatedSubmission);
+    if (
+      application &&
+      [
+        "approved",
+        "submission_pending",
+        "submission_failed",
+        "needs_user_action",
+      ].includes(String(application.status))
+    ) {
+      tx.set(userId, "applications", String(existing.application_id), {
+        ...application,
+        status: "closed",
+        updated_at: now,
+      });
+    }
+    tx.logAudit(userId, "submission.cancelled", "submission", {
+      entityId: submissionId,
+      status: "cancelled",
+    });
+
+    return toSubmission(updatedSubmission);
   });
 }
 
@@ -934,59 +1021,73 @@ export async function completeAssistedSubmissionRecord(input: {
   externalReference?: string;
   note?: string;
 }): Promise<SubmissionRecord> {
-  return transaction(async (client) => {
-    const { rows } = await client.query<Row>(
-      `UPDATE submissions
-       SET status = 'submitted', external_submission_id = $3,
-           submitted_at = now(), failure_code = NULL, failure_message = NULL,
-           attempt_count = attempt_count + 1, updated_at = now()
-       WHERE id = $1 AND user_id = $2 AND mode = 'assisted'
-         AND status = 'needs_user_action'
-       RETURNING *`,
-      [input.submissionId, input.userId, input.externalReference?.trim() || null],
-    );
-    if (!rows[0]) {
+  return withTransaction(async (tx) => {
+    const existing = await tx.get(input.userId, "submissions", input.submissionId);
+    if (
+      !existing ||
+      String(existing.user_id) !== input.userId ||
+      existing.mode !== "assisted" ||
+      existing.status !== "needs_user_action"
+    ) {
       throw new AppError(
         "CONFLICT",
         "Only an awaiting assisted submission can be marked complete.",
       );
     }
-    const submission = toSubmission(rows[0]);
-    await client.query(
-      `UPDATE applications
-       SET status = 'submitted', submitted_at = now(), updated_at = now()
-       WHERE id = $1 AND user_id = $2 AND status = 'needs_user_action'`,
-      [submission.applicationId, input.userId],
+
+    const now = nowIso();
+    const attemptCount = Number(existing.attempt_count ?? 0) + 1;
+    const submission: Row = {
+      ...existing,
+      status: "submitted",
+      external_submission_id: input.externalReference?.trim() || null,
+      submitted_at: now,
+      failure_code: null,
+      failure_message: null,
+      attempt_count: attemptCount,
+      updated_at: now,
+    };
+    const application = await tx.get(
+      input.userId,
+      "applications",
+      String(existing.application_id),
     );
-    await client.query(
-      `INSERT INTO submission_attempts (
-         id, user_id, submission_id, attempt_no, status, idempotency_key,
-         request_summary, response_payload, finished_at
-       ) VALUES ($1,$2,$3,$4,'succeeded',$5,$6::jsonb,$7::jsonb,now())`,
-      [
-        randomUUID(),
-        input.userId,
-        input.submissionId,
-        submission.attemptCount,
-        submission.idempotencyKey,
-        JSON.stringify({ assistedCompletion: true, note: input.note?.trim() || null }),
-        JSON.stringify({ externalReference: input.externalReference?.trim() || null }),
-      ],
-    );
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-       VALUES ($1,'submission.succeeded','submission',$2,$3::jsonb)`,
-      [
-        input.userId,
-        input.submissionId,
-        JSON.stringify({
-          status: "submitted",
-          assisted: true,
-          externalReference: input.externalReference?.trim() || null,
-        }),
-      ],
-    );
-    return submission;
+    const attemptId = newId();
+    const attemptRow: Row = {
+      id: attemptId,
+      user_id: input.userId,
+      submission_id: input.submissionId,
+      attempt_no: attemptCount,
+      status: "succeeded",
+      idempotency_key: String(existing.idempotency_key),
+      request_summary: { assistedCompletion: true, note: input.note?.trim() || null },
+      response_payload: { externalReference: input.externalReference?.trim() || null },
+      error_code: null,
+      error_message: null,
+      started_at: now,
+      finished_at: now,
+      created_at: now,
+      updated_at: now,
+    };
+
+    tx.set(input.userId, "submissions", input.submissionId, submission);
+    if (application && application.status === "needs_user_action") {
+      tx.set(input.userId, "applications", String(existing.application_id), {
+        ...application,
+        status: "submitted",
+        submitted_at: now,
+        updated_at: now,
+      });
+    }
+    tx.set(input.userId, "submissionAttempts", attemptId, attemptRow);
+    tx.logAudit(input.userId, "submission.succeeded", "submission", {
+      entityId: input.submissionId,
+      status: "submitted",
+      assisted: true,
+      externalReference: input.externalReference?.trim() || null,
+    });
+
+    return toSubmission(submission);
   });
 }
 
@@ -994,10 +1095,10 @@ export async function listAttempts(
   userId: string,
   submissionId: string,
 ): Promise<SubmissionAttemptRecord[]> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM submission_attempts
-      WHERE user_id = $1 AND submission_id = $2 ORDER BY attempt_no DESC`,
-    [userId, submissionId],
-  );
-  return rows.map(toAttempt);
+  const rows = await listRows(userId, "submissionAttempts", {
+    where: { submission_id: submissionId },
+  });
+  return rows
+    .sort((a, b) => Number(b.attempt_no ?? 0) - Number(a.attempt_no ?? 0))
+    .map(toAttempt);
 }

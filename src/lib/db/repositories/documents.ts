@@ -1,7 +1,18 @@
 import "server-only";
 
-import { randomUUID } from "node:crypto";
-import { query, transaction } from "@/lib/db/client";
+import {
+  appendAuditEvent,
+  deterministicId,
+  getRow,
+  listRows,
+  newId,
+  nowIso,
+  patchRow,
+  removeRow,
+  saveRow,
+  withTransaction,
+  type Row,
+} from "@/lib/db/firestore";
 import type {
   CareerFact,
   CareerFactWithSource,
@@ -9,8 +20,6 @@ import type {
   FactEditInput,
 } from "@/lib/career/fact-schema";
 import { AppError } from "@/lib/errors";
-
-type Row = Record<string, unknown>;
 
 export type DocumentRecord = {
   id: string;
@@ -133,11 +142,30 @@ function toFact(row: Row): CareerFactWithSource {
   };
 }
 
-const FACT_SELECT = `
-  SELECT f.*, d.file_name AS source_document_name
-  FROM career_facts f
-  JOIN documents d ON d.id = f.document_id
-`;
+async function attachSourceDocumentName(
+  userId: string,
+  facts: Row[],
+  excludeDeletedDocuments: boolean,
+): Promise<CareerFactWithSource[]> {
+  const documents = await listRows(userId, "documents");
+  const documentsById = new Map(
+    documents.map((document) => [String(document.id), document]),
+  );
+  return facts
+    .filter((fact) => {
+      const document = documentsById.get(String(fact.document_id));
+      if (!document) return false;
+      return !excludeDeletedDocuments || !document.deleted_at;
+    })
+    .map((fact) =>
+      toFact({
+        ...fact,
+        source_document_name: String(
+          documentsById.get(String(fact.document_id))?.file_name ?? "",
+        ),
+      }),
+    );
+}
 
 export async function createDocumentRecord(input: {
   id: string;
@@ -148,58 +176,81 @@ export async function createDocumentRecord(input: {
   storagePath: string;
   sha256: string;
 }): Promise<DocumentRecord> {
-  const { rows } = await query<Row>(
-    `INSERT INTO documents (id, user_id, file_name, mime_type, size_bytes, storage_path, sha256, status)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,'uploaded')
-     RETURNING *`,
-    [
-      input.id,
-      input.userId,
-      input.fileName,
-      input.mimeType,
-      input.sizeBytes,
-      input.storagePath,
-      input.sha256,
-    ],
-  );
-  return toDocument(rows[0]);
+  const row = await saveRow(input.userId, "documents", input.id, {
+    user_id: input.userId,
+    kind: "cv_upload",
+    source: "user_upload",
+    file_name: input.fileName,
+    mime_type: input.mimeType,
+    size_bytes: input.sizeBytes,
+    storage_path: input.storagePath,
+    sha256: input.sha256,
+    status: "uploaded",
+    error_message: null,
+    deleted_at: null,
+  });
+  return toDocument(row);
 }
 
 export async function listDocuments(userId: string): Promise<DocumentSummary[]> {
-  const { rows } = await query<Row>(
-    `SELECT d.*, e.status AS extraction_status,
-            (SELECT count(*) FROM career_facts f WHERE f.document_id = d.id) AS fact_count,
-            (SELECT count(*) FROM career_facts f
-              WHERE f.document_id = d.id
-                AND f.verification_status = 'verified'
-                AND f.confirmation_status = 'confirmed') AS verified_fact_count
-     FROM documents d
-     LEFT JOIN LATERAL (
-       SELECT status FROM document_extractions
-       WHERE document_id = d.id ORDER BY created_at DESC LIMIT 1
-     ) e ON true
-     WHERE d.user_id = $1 AND d.deleted_at IS NULL
-     ORDER BY d.created_at DESC`,
-    [userId],
-  );
-  return rows.map((row) => ({
-    ...toDocument(row),
-    extractionStatus: asString(row.extraction_status),
-    factCount: Number(row.fact_count ?? 0),
-    verifiedFactCount: Number(row.verified_fact_count ?? 0),
-  }));
+  const [documents, extractions, facts] = await Promise.all([
+    listRows(userId, "documents", {
+      where: { deleted_at: null },
+      orderBy: "created_at",
+      direction: "desc",
+    }),
+    listRows(userId, "documentExtractions", {
+      orderBy: "created_at",
+      direction: "desc",
+    }),
+    listRows(userId, "careerFacts"),
+  ]);
+
+  const extractionStatusByDocument = new Map<string, string | null>();
+  for (const extraction of extractions) {
+    const documentId = String(extraction.document_id);
+    if (!extractionStatusByDocument.has(documentId)) {
+      extractionStatusByDocument.set(documentId, asString(extraction.status));
+    }
+  }
+
+  const factCountsByDocument = new Map<string, { total: number; verified: number }>();
+  for (const fact of facts) {
+    const documentId = String(fact.document_id);
+    const counts = factCountsByDocument.get(documentId) ?? {
+      total: 0,
+      verified: 0,
+    };
+    counts.total += 1;
+    if (
+      fact.verification_status === "verified" &&
+      fact.confirmation_status === "confirmed"
+    ) {
+      counts.verified += 1;
+    }
+    factCountsByDocument.set(documentId, counts);
+  }
+
+  return documents.map((row) => {
+    const counts = factCountsByDocument.get(String(row.id));
+    return {
+      ...toDocument(row),
+      extractionStatus: extractionStatusByDocument.get(String(row.id)) ?? null,
+      factCount: counts?.total ?? 0,
+      verifiedFactCount: counts?.verified ?? 0,
+    };
+  });
 }
 
 export async function getDocument(
   userId: string,
   documentId: string,
 ): Promise<DocumentRecord> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM documents WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
-    [documentId, userId],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Document not found.");
-  return toDocument(rows[0]);
+  const row = await getRow(userId, "documents", documentId);
+  if (!row || row.deleted_at) {
+    throw new AppError("NOT_FOUND", "Document not found.");
+  }
+  return toDocument(row);
 }
 
 export async function updateDocumentStatus(
@@ -208,30 +259,33 @@ export async function updateDocumentStatus(
   status: DocumentRecord["status"],
   errorMessage?: string | null,
 ): Promise<void> {
-  const { rowCount } = await query(
-    `UPDATE documents SET status = $3, error_message = $4, updated_at = now()
-     WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
-    [documentId, userId, status, errorMessage ?? null],
-  );
-  if (!rowCount) throw new AppError("NOT_FOUND", "Document not found.");
+  const existing = await getRow(userId, "documents", documentId);
+  if (!existing || existing.deleted_at) {
+    throw new AppError("NOT_FOUND", "Document not found.");
+  }
+  await patchRow(userId, "documents", documentId, {
+    status,
+    error_message: errorMessage ?? null,
+  });
 }
 
 export async function softDeleteDocument(
   userId: string,
   documentId: string,
 ): Promise<void> {
-  await transaction(async (client) => {
-    const { rowCount } = await client.query(
-      `UPDATE documents SET status = 'deleted', deleted_at = now(), updated_at = now()
-       WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
-      [documentId, userId],
-    );
-    if (!rowCount) throw new AppError("NOT_FOUND", "Document not found.");
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-       VALUES ($1, 'document.deleted', 'document', $2, $3::jsonb)`,
-      [userId, documentId, JSON.stringify({})],
-    );
+  await withTransaction(async (tx) => {
+    const document = await tx.get(userId, "documents", documentId);
+    if (!document || document.deleted_at) {
+      throw new AppError("NOT_FOUND", "Document not found.");
+    }
+
+    tx.update(userId, "documents", documentId, {
+      status: "deleted",
+      deleted_at: nowIso(),
+    });
+    tx.logAudit(userId, "document.deleted", "document", {
+      entity_id: documentId,
+    });
   });
 }
 
@@ -243,20 +297,19 @@ export async function createAiRun(input: {
   promptVersion: string;
   inputSummary: string;
 }): Promise<string> {
-  const id = randomUUID();
-  await query(
-    `INSERT INTO ai_generation_runs (id, user_id, flow_name, provider, model, prompt_version, input_summary)
-     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-    [
-      id,
-      input.userId,
-      input.flowName,
-      input.provider,
-      input.model,
-      input.promptVersion,
-      input.inputSummary,
-    ],
-  );
+  const id = newId();
+  await saveRow(input.userId, "aiGenerationRuns", id, {
+    user_id: input.userId,
+    flow_name: input.flowName,
+    provider: input.provider,
+    model: input.model,
+    prompt_version: input.promptVersion,
+    status: "running",
+    input_summary: input.inputSummary,
+    error_message: null,
+    started_at: nowIso(),
+    completed_at: null,
+  });
   return id;
 }
 
@@ -266,11 +319,11 @@ export async function completeAiRun(
   status: "succeeded" | "failed",
   errorMessage?: string,
 ): Promise<void> {
-  await query(
-    `UPDATE ai_generation_runs SET status = $3, error_message = $4, completed_at = now()
-     WHERE id = $1 AND user_id = $2`,
-    [runId, userId, status, errorMessage ?? null],
-  );
+  await patchRow(userId, "aiGenerationRuns", runId, {
+    status,
+    error_message: errorMessage ?? null,
+    completed_at: nowIso(),
+  });
 }
 
 export async function createExtraction(input: {
@@ -280,22 +333,22 @@ export async function createExtraction(input: {
   promptVersion: string;
   inputHash: string;
 }): Promise<ExtractionRecord> {
-  const id = randomUUID();
-  const { rows } = await query<Row>(
-    `INSERT INTO document_extractions
-       (id, user_id, document_id, ai_generation_run_id, prompt_version, input_hash, status)
-     VALUES ($1,$2,$3,$4,$5,$6,'pending')
-     RETURNING *`,
-    [
-      id,
-      input.userId,
-      input.documentId,
-      input.aiGenerationRunId,
-      input.promptVersion,
-      input.inputHash,
-    ],
-  );
-  return toExtraction(rows[0]);
+  const id = newId();
+  const row = await saveRow(input.userId, "documentExtractions", id, {
+    user_id: input.userId,
+    document_id: input.documentId,
+    ai_generation_run_id: input.aiGenerationRunId,
+    status: "pending",
+    model: null,
+    prompt_version: input.promptVersion,
+    input_hash: input.inputHash,
+    extracted_data: {},
+    warnings: [],
+    raw_text: null,
+    error_message: null,
+    completed_at: null,
+  });
+  return toExtraction(row);
 }
 
 export async function completeExtraction(
@@ -310,36 +363,29 @@ export async function completeExtraction(
     errorMessage?: string;
   },
 ): Promise<ExtractionRecord> {
-  const { rows } = await query<Row>(
-    `UPDATE document_extractions SET
-       status = $3, model = $4, extracted_data = $5::jsonb, warnings = $6::jsonb,
-       raw_text = $7, error_message = $8, completed_at = now()
-     WHERE id = $1 AND user_id = $2
-     RETURNING *`,
-    [
-      extractionId,
-      userId,
-      input.status,
-      input.model,
-      JSON.stringify(input.extractedData),
-      JSON.stringify(input.warnings),
-      input.rawText,
-      input.errorMessage ?? null,
-    ],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Extraction not found.");
-  return toExtraction(rows[0]);
+  const row = await patchRow(userId, "documentExtractions", extractionId, {
+    status: input.status,
+    model: input.model,
+    extracted_data: input.extractedData,
+    warnings: input.warnings,
+    raw_text: input.rawText,
+    error_message: input.errorMessage ?? null,
+    completed_at: nowIso(),
+  });
+  if (!row) throw new AppError("NOT_FOUND", "Extraction not found.");
+  return toExtraction(row);
 }
 
 export async function getLatestExtraction(
   userId: string,
   documentId: string,
 ): Promise<ExtractionRecord | null> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM document_extractions
-     WHERE user_id = $1 AND document_id = $2 ORDER BY created_at DESC LIMIT 1`,
-    [userId, documentId],
-  );
+  const rows = await listRows(userId, "documentExtractions", {
+    where: { document_id: documentId },
+    orderBy: "created_at",
+    direction: "desc",
+    limit: 1,
+  });
   return rows[0] ? toExtraction(rows[0]) : null;
 }
 
@@ -347,11 +393,12 @@ export async function markExtractionApplied(
   userId: string,
   extractionId: string,
 ): Promise<void> {
-  await query(
-    `UPDATE document_extractions SET status = 'applied', completed_at = coalesce(completed_at, now())
-     WHERE id = $1 AND user_id = $2`,
-    [extractionId, userId],
-  );
+  const existing = await getRow(userId, "documentExtractions", extractionId);
+  if (!existing) return;
+  await patchRow(userId, "documentExtractions", extractionId, {
+    status: "applied",
+    completed_at: existing.completed_at ?? nowIso(),
+  });
 }
 
 export async function insertFacts(
@@ -366,25 +413,36 @@ export async function insertFacts(
     dedupeKey: string;
   }>,
 ): Promise<CareerFactWithSource[]> {
-  await transaction(async (client) => {
+  await withTransaction(async (tx) => {
+    const pending: Array<{
+      id: string;
+      fact: (typeof facts)[number];
+    }> = [];
+    const seen = new Set<string>();
     for (const fact of facts) {
-      await client.query(
-        `INSERT INTO career_facts
-           (user_id, document_id, extraction_id, dedupe_key, category, description,
-            attributes, extraction_confidence)
-         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8)
-         ON CONFLICT (user_id, document_id, dedupe_key) DO NOTHING`,
-        [
-          userId,
-          documentId,
-          extractionId,
-          fact.dedupeKey,
-          fact.category,
-          fact.description,
-          JSON.stringify(fact.attributes),
-          fact.extractionConfidence,
-        ],
-      );
+      const id = deterministicId(userId, documentId, fact.dedupeKey);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (!(await tx.get(userId, "careerFacts", id))) {
+        pending.push({ id, fact });
+      }
+    }
+
+    for (const { id, fact } of pending) {
+      tx.set(userId, "careerFacts", id, {
+        user_id: userId,
+        document_id: documentId,
+        extraction_id: extractionId,
+        dedupe_key: fact.dedupeKey,
+        category: fact.category,
+        description: fact.description,
+        attributes: fact.attributes,
+        extraction_confidence: fact.extractionConfidence,
+        verification_status: "unverified",
+        confirmation_status: "pending",
+        confirmed_at: null,
+        created_by: "ai",
+      });
     }
   });
   return listFactsForDocument(userId, documentId);
@@ -394,56 +452,70 @@ export async function listFactsForDocument(
   userId: string,
   documentId: string,
 ): Promise<CareerFactWithSource[]> {
-  const { rows } = await query<Row>(
-    `${FACT_SELECT} WHERE f.user_id = $1 AND f.document_id = $2
-     ORDER BY f.created_at ASC, f.id ASC`,
-    [userId, documentId],
-  );
-  return rows.map(toFact);
+  const facts = await listRows(userId, "careerFacts", {
+    where: { document_id: documentId },
+  });
+  facts.sort((a, b) => {
+    const created = String(a.created_at ?? "").localeCompare(String(b.created_at ?? ""));
+    return created !== 0 ? created : String(a.id).localeCompare(String(b.id));
+  });
+  return attachSourceDocumentName(userId, facts, false);
 }
 
 export async function listAllFacts(userId: string): Promise<CareerFactWithSource[]> {
-  const { rows } = await query<Row>(
-    `${FACT_SELECT}
-     WHERE f.user_id = $1 AND d.deleted_at IS NULL
-     ORDER BY f.verification_status, f.created_at DESC`,
-    [userId],
-  );
-  return rows.map(toFact);
+  const facts = await listRows(userId, "careerFacts");
+  facts.sort((a, b) => {
+    const status = String(a.verification_status ?? "").localeCompare(
+      String(b.verification_status ?? ""),
+    );
+    if (status !== 0) return status;
+    return String(b.created_at ?? "").localeCompare(String(a.created_at ?? ""));
+  });
+  return attachSourceDocumentName(userId, facts, true);
 }
 
 export async function listVerifiedFacts(userId: string): Promise<CareerFactWithSource[]> {
-  const { rows } = await query<Row>(
-    `${FACT_SELECT}
-      WHERE f.user_id = $1 AND d.deleted_at IS NULL
-        AND f.verification_status = 'verified' AND f.confirmation_status = 'confirmed'
-      ORDER BY f.created_at DESC`,
-    [userId],
-  );
-  return rows.map(toFact);
+  const facts = await listRows(userId, "careerFacts", {
+    where: {
+      verification_status: "verified",
+      confirmation_status: "confirmed",
+    },
+    orderBy: "created_at",
+    direction: "desc",
+  });
+  return attachSourceDocumentName(userId, facts, true);
 }
 
 export async function countVerifiedFacts(userId: string): Promise<number> {
-  const { rows } = await query<Row>(
-    `SELECT count(*)::int AS total
-     FROM career_facts f JOIN documents d ON d.id = f.document_id
-     WHERE f.user_id = $1 AND d.deleted_at IS NULL
-       AND f.verification_status = 'verified' AND f.confirmation_status = 'confirmed'`,
-    [userId],
+  const [facts, documents] = await Promise.all([
+    listRows(userId, "careerFacts", {
+      where: {
+        verification_status: "verified",
+        confirmation_status: "confirmed",
+      },
+    }),
+    listRows(userId, "documents"),
+  ]);
+  const activeDocumentIds = new Set(
+    documents
+      .filter((document) => !document.deleted_at)
+      .map((document) => String(document.id)),
   );
-  return Number(rows[0]?.total ?? 0);
+  return facts.filter((fact) => activeDocumentIds.has(String(fact.document_id))).length;
 }
 
 export async function getFact(
   userId: string,
   factId: string,
 ): Promise<CareerFactWithSource> {
-  const { rows } = await query<Row>(`${FACT_SELECT} WHERE f.id = $1 AND f.user_id = $2`, [
-    factId,
-    userId,
-  ]);
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Career fact not found.");
-  return toFact(rows[0]);
+  const fact = await getRow(userId, "careerFacts", factId);
+  if (!fact) throw new AppError("NOT_FOUND", "Career fact not found.");
+  const document = await getRow(userId, "documents", String(fact.document_id));
+  if (!document) throw new AppError("NOT_FOUND", "Career fact not found.");
+  return toFact({
+    ...fact,
+    source_document_name: String(document.file_name ?? ""),
+  });
 }
 
 export async function updateFact(
@@ -451,47 +523,33 @@ export async function updateFact(
   factId: string,
   input: FactEditInput,
 ): Promise<CareerFactWithSource> {
-  const sets: string[] = [];
-  const values: unknown[] = [];
+  const existing = await getRow(userId, "careerFacts", factId);
+  if (!existing) throw new AppError("NOT_FOUND", "Career fact not found.");
 
-  function addSet(fragment: string, value: unknown): void {
-    values.push(value);
-    sets.push(`${fragment} $${values.length}`);
-  }
-
-  if (input.description !== undefined) addSet("description =", input.description);
-  if (input.category !== undefined) addSet("category =", input.category);
+  const patch: Row = {};
+  if (input.description !== undefined) patch.description = input.description;
+  if (input.category !== undefined) patch.category = input.category;
   if (input.decision === "confirm") {
-    sets.push("verification_status = 'verified'");
-    sets.push("confirmation_status = 'confirmed'");
-    sets.push("confirmed_at = now()");
+    patch.verification_status = "verified";
+    patch.confirmation_status = "confirmed";
+    patch.confirmed_at = nowIso();
   }
   if (input.decision === "reject") {
-    sets.push("verification_status = 'rejected'");
-    sets.push("confirmation_status = 'rejected'");
-    sets.push("confirmed_at = NULL");
+    patch.verification_status = "rejected";
+    patch.confirmation_status = "rejected";
+    patch.confirmed_at = null;
   }
-  sets.push("updated_at = now()");
 
-  values.push(factId, userId);
-  const { rowCount } = await query(
-    `UPDATE career_facts SET ${sets.join(", ")} WHERE id = $${values.length - 1} AND user_id = $${values.length}`,
-    values,
-  );
-  if (!rowCount) throw new AppError("NOT_FOUND", "Career fact not found.");
-
-  await query(
-    `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-     VALUES ($1, 'career_fact.reviewed', 'career_fact', $2, $3::jsonb)`,
-    [userId, factId, JSON.stringify({ decision: input.decision ?? "edited" })],
-  );
+  await patchRow(userId, "careerFacts", factId, patch);
+  await appendAuditEvent(userId, "career_fact.reviewed", "career_fact", {
+    entity_id: factId,
+    decision: input.decision ?? "edited",
+  });
   return getFact(userId, factId);
 }
 
 export async function deleteFact(userId: string, factId: string): Promise<void> {
-  const { rowCount } = await query(
-    `DELETE FROM career_facts WHERE id = $1 AND user_id = $2`,
-    [factId, userId],
-  );
-  if (!rowCount) throw new AppError("NOT_FOUND", "Career fact not found.");
+  const existing = await getRow(userId, "careerFacts", factId);
+  if (!existing) throw new AppError("NOT_FOUND", "Career fact not found.");
+  await removeRow(userId, "careerFacts", factId);
 }

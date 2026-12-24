@@ -1,12 +1,10 @@
-import "server-only";
+﻿import "server-only";
 
-import { randomUUID } from "node:crypto";
-import { query } from "@/lib/db/client";
+import { deterministicId, getRow, listRows, saveRow, type Row } from "@/lib/db/firestore";
 import { AppError } from "@/lib/errors";
 import type { JobMatchResult, MatchCheck } from "@/lib/matching/types";
 import { toJob, type JobRecord } from "./jobs";
 
-type Row = Record<string, unknown>;
 export type JobUserState = "new" | "saved" | "rejected";
 export type MatchView = "recommended" | "new" | "saved" | "rejected";
 
@@ -25,6 +23,10 @@ export type DashboardItem = {
   stateNotes: string | null;
 };
 
+function asString(value: unknown): string | null {
+  return value === null || value === undefined ? null : String(value);
+}
+
 function asJson<T>(value: unknown, fallback: T): T {
   if (value === null || value === undefined) return fallback;
   if (typeof value === "string") {
@@ -35,6 +37,10 @@ function asJson<T>(value: unknown, fallback: T): T {
     }
   }
   return value as T;
+}
+
+function asDate(value: unknown): Date {
+  return value ? new Date(String(value)) : new Date();
 }
 
 function asChecks(value: unknown): MatchCheck[] {
@@ -57,83 +63,6 @@ function asFactorScores(value: unknown): JobMatchResult["factorScores"] {
 }
 
 function toMatch(row: Row): MatchRecord {
-  if (!row.m_id) throw new AppError("NOT_FOUND", "Match not found.");
-  const score = Number(row.overall_score ?? row.m_overall_score);
-  return {
-    id: String(row.m_id),
-    userId: String(row.user_id),
-    jobId: String(row.job_id),
-    overallScore: score,
-    skillScore: Number(row.m_skill_score),
-    experienceScore: Number(row.m_experience_score),
-    locationScore: Number(row.m_location_score),
-    salaryScore: Number(row.m_salary_score),
-    verdict: String(row.m_verdict) as JobMatchResult["verdict"],
-    factorScores: asFactorScores(row.m_factor_scores),
-    strongAreas: asChecks(row.m_strong_areas),
-    missingQualifications: asChecks(row.m_missing_qualifications),
-    concerns: asChecks(row.m_concerns),
-    reasons: asChecks(row.m_reasons),
-    mandatoryChecks: asChecks(row.m_mandatory_checks),
-    preferredChecks: asChecks(row.m_preferred_checks),
-    model: "deterministic-v1",
-    createdAt: new Date(String(row.m_created_at ?? new Date())),
-    updatedAt: new Date(String(row.m_updated_at ?? new Date())),
-  };
-}
-
-export async function saveMatch(
-  userId: string,
-  jobId: string,
-  result: JobMatchResult,
-): Promise<MatchRecord> {
-  const id = randomUUID();
-  const { rows } = await query<Row>(
-    `INSERT INTO job_matches (
-       id, user_id, job_id, overall_score, skill_score, experience_score,
-       location_score, salary_score, verdict, factor_scores, strong_areas,
-       missing_qualifications, concerns, reasons, mandatory_checks, preferred_checks, model
-     ) VALUES (
-       $1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb,
-       $14::jsonb,$15::jsonb,$16::jsonb,$17
-     )
-     ON CONFLICT (user_id, job_id) DO UPDATE SET
-       overall_score = EXCLUDED.overall_score, skill_score = EXCLUDED.skill_score,
-       experience_score = EXCLUDED.experience_score, location_score = EXCLUDED.location_score,
-       salary_score = EXCLUDED.salary_score, verdict = EXCLUDED.verdict,
-       factor_scores = EXCLUDED.factor_scores, strong_areas = EXCLUDED.strong_areas,
-       missing_qualifications = EXCLUDED.missing_qualifications, concerns = EXCLUDED.concerns,
-       reasons = EXCLUDED.reasons, mandatory_checks = EXCLUDED.mandatory_checks,
-       preferred_checks = EXCLUDED.preferred_checks, model = EXCLUDED.model,
-       updated_at = now()
-     RETURNING id, user_id, job_id, overall_score, skill_score, experience_score,
-       location_score, salary_score, verdict, factor_scores, strong_areas,
-       missing_qualifications, concerns, reasons, mandatory_checks, preferred_checks,
-       model, created_at, updated_at`,
-    [
-      id,
-      userId,
-      jobId,
-      result.overallScore,
-      result.skillScore,
-      result.experienceScore,
-      result.locationScore,
-      result.salaryScore,
-      result.verdict,
-      JSON.stringify(result.factorScores),
-      JSON.stringify(result.strongAreas),
-      JSON.stringify(result.missingQualifications),
-      JSON.stringify(result.concerns),
-      JSON.stringify(result.reasons),
-      JSON.stringify(result.mandatoryChecks),
-      JSON.stringify(result.preferredChecks),
-      result.model,
-    ],
-  );
-  return mapSavedMatch(rows[0]);
-}
-
-function mapSavedMatch(row: Row): MatchRecord {
   return {
     id: String(row.id),
     userId: String(row.user_id),
@@ -152,29 +81,56 @@ function mapSavedMatch(row: Row): MatchRecord {
     mandatoryChecks: asChecks(row.mandatory_checks),
     preferredChecks: asChecks(row.preferred_checks),
     model: "deterministic-v1",
-    createdAt: new Date(String(row.created_at)),
-    updatedAt: new Date(String(row.updated_at)),
+    createdAt: asDate(row.created_at),
+    updatedAt: asDate(row.updated_at),
   };
 }
 
-const DASHBOARD_FROM = `FROM jobs j
-  LEFT JOIN LATERAL (
-    SELECT * FROM job_matches m0
-    WHERE m0.user_id = j.user_id AND m0.job_id = j.id
-    ORDER BY m0.updated_at DESC LIMIT 1
-  ) m ON true
-  LEFT JOIN job_user_states s ON s.user_id = j.user_id AND s.job_id = j.id`;
+export async function saveMatch(
+  userId: string,
+  jobId: string,
+  result: JobMatchResult,
+): Promise<MatchRecord> {
+  // Deterministic ID enforces UNIQUE (user_id, job_id) from the SQL schema.
+  const id = deterministicId(userId, jobId);
+  const existing = await getRow(userId, "jobMatches", id);
+  const row = await saveRow(userId, "jobMatches", id, {
+    ...(existing ?? {}),
+    user_id: userId,
+    job_id: jobId,
+    overall_score: result.overallScore,
+    skill_score: result.skillScore,
+    experience_score: result.experienceScore,
+    location_score: result.locationScore,
+    salary_score: result.salaryScore,
+    verdict: result.verdict,
+    factor_scores: result.factorScores,
+    strong_areas: result.strongAreas,
+    missing_qualifications: result.missingQualifications,
+    concerns: result.concerns,
+    reasons: result.reasons,
+    mandatory_checks: result.mandatoryChecks,
+    preferred_checks: result.preferredChecks,
+    model: result.model,
+  });
+  return toMatch(row);
+}
 
-function dashboardCondition(view: MatchView): string {
+function dashboardCondition(
+  view: MatchView,
+  match: MatchRecord | null,
+  state: JobUserState | null,
+  minScore: number,
+): boolean {
   switch (view) {
     case "recommended":
-      return "AND m.overall_score >= $3";
+      return (match?.overallScore ?? -Infinity) >= minScore;
     case "saved":
-      return "AND s.state = 'saved'";
+      return state === "saved";
     case "rejected":
-      return "AND s.state = 'rejected'";
+      return state === "rejected";
     default:
-      return "AND (s.state IS NULL OR s.state = 'new')";
+      return state === null || state === "new";
   }
 }
 
@@ -186,40 +142,68 @@ export async function listDashboard(
   const minScore = options.minScore ?? 65;
   const limit = options.limit ?? 20;
   const offset = options.offset ?? 0;
-  const condition = dashboardCondition(view);
-  const where = `WHERE j.user_id = $1 AND j.status = 'active' ${condition}`;
 
-  const [rows, count] = await Promise.all([
-    query<Row>(
-      `SELECT j.*, m.id AS m_id, m.overall_score AS m_overall_score,
-              m.skill_score AS m_skill_score, m.experience_score AS m_experience_score,
-              m.location_score AS m_location_score, m.salary_score AS m_salary_score,
-              m.verdict AS m_verdict, m.factor_scores AS m_factor_scores,
-              m.strong_areas AS m_strong_areas, m.missing_qualifications AS m_missing_qualifications,
-              m.concerns AS m_concerns, m.reasons AS m_reasons,
-              m.mandatory_checks AS m_mandatory_checks, m.preferred_checks AS m_preferred_checks,
-              m.created_at AS m_created_at, m.updated_at AS m_updated_at,
-              s.state AS user_state, s.notes AS state_notes
-       ${DASHBOARD_FROM} ${where}
-       ORDER BY coalesce(m.overall_score, 0) DESC, j.posted_at DESC NULLS LAST, j.created_at DESC
-       LIMIT $4 OFFSET $5`,
-      [userId, view, minScore, limit, offset],
-    ),
-    query<Row>(`SELECT count(*)::int AS total ${DASHBOARD_FROM} ${where}`, [
-      userId,
-      view,
-      minScore,
-    ]),
+  const [jobRows, matchRows, stateRows] = await Promise.all([
+    listRows(userId, "jobs", { where: { status: "active" } }),
+    listRows(userId, "jobMatches"),
+    listRows(userId, "jobUserStates"),
   ]);
 
+  const matchesByJobId = new Map<string, MatchRecord>();
+  for (const row of matchRows) {
+    if (asString(row.user_id) !== userId) continue;
+    const match = toMatch(row);
+    // Preserve "latest match per job" semantics (LATERAL ORDER BY updated_at DESC LIMIT 1).
+    const existing = matchesByJobId.get(match.jobId);
+    if (!existing || match.updatedAt.getTime() > existing.updatedAt.getTime()) {
+      matchesByJobId.set(match.jobId, match);
+    }
+  }
+
+  const statesByJobId = new Map<string, { state: JobUserState; notes: string | null }>();
+  for (const row of stateRows) {
+    if (asString(row.user_id) !== userId) continue;
+    const jobId = asString(row.job_id);
+    if (!jobId) continue;
+    statesByJobId.set(jobId, {
+      state: String(row.state) as JobUserState,
+      notes: typeof row.notes === "string" ? row.notes : null,
+    });
+  }
+
+  const items: DashboardItem[] = [];
+  for (const row of jobRows) {
+    if (asString(row.user_id) !== userId) continue;
+    const job = toJob(row);
+    const match = matchesByJobId.get(job.id) ?? null;
+    const stateEntry = statesByJobId.get(job.id) ?? null;
+    const state = stateEntry?.state ?? null;
+    if (!dashboardCondition(view, match, state, minScore)) continue;
+    items.push({
+      job,
+      match,
+      state,
+      stateNotes: stateEntry?.notes ?? null,
+    });
+  }
+
+  items.sort((a, b) => {
+    const scoreA = a.match?.overallScore ?? 0;
+    const scoreB = b.match?.overallScore ?? 0;
+    if (scoreA !== scoreB) return scoreB - scoreA;
+    const postedA = a.job.postedAt;
+    const postedB = b.job.postedAt;
+    if (postedA !== postedB) {
+      if (postedA === null) return 1;
+      if (postedB === null) return -1;
+      return postedB.localeCompare(postedA);
+    }
+    return b.job.createdAt.getTime() - a.job.createdAt.getTime();
+  });
+
   return {
-    items: rows.rows.map((row) => ({
-      job: toJob(row),
-      match: row.m_id ? toMatch(row) : null,
-      state: (row.user_state as JobUserState | null) ?? null,
-      stateNotes: typeof row.state_notes === "string" ? row.state_notes : null,
-    })),
-    total: Number(count.rows[0]?.total ?? 0),
+    items: items.slice(offset, offset + limit),
+    total: items.length,
   };
 }
 
@@ -227,16 +211,11 @@ export async function getLatestMatch(
   userId: string,
   jobId: string,
 ): Promise<MatchRecord | null> {
-  const { rows } = await query<Row>(
-    `SELECT id, user_id, job_id, overall_score, skill_score, experience_score,
-            location_score, salary_score, verdict, factor_scores, strong_areas,
-            missing_qualifications, concerns, reasons, mandatory_checks, preferred_checks,
-            model, created_at, updated_at
-     FROM job_matches WHERE user_id = $1 AND job_id = $2
-     ORDER BY updated_at DESC LIMIT 1`,
-    [userId, jobId],
-  );
-  return rows[0] ? mapSavedMatch(rows[0]) : null;
+  // Deterministic ID mirrors UNIQUE (user_id, job_id); at most one match exists.
+  const id = deterministicId(userId, jobId);
+  const row = await getRow(userId, "jobMatches", id);
+  if (!row || asString(row.user_id) !== userId) return null;
+  return toMatch(row);
 }
 
 export async function setJobUserState(
@@ -245,16 +224,16 @@ export async function setJobUserState(
   state: JobUserState,
   notes?: string,
 ): Promise<JobUserState> {
-  const { rows } = await query<Row>(
-    `INSERT INTO job_user_states (user_id, job_id, state, notes)
-     VALUES ($1, $2, $3, $4)
-     ON CONFLICT (user_id, job_id) DO UPDATE SET
-       state = EXCLUDED.state,
-       notes = EXCLUDED.notes,
-       updated_at = now()
-     RETURNING state`,
-    [userId, jobId, state, notes?.trim() || null],
-  );
-  if (!rows[0]) throw new AppError("INTERNAL_ERROR", "Could not save job state.");
-  return String(rows[0].state) as JobUserState;
+  // Deterministic ID enforces PRIMARY KEY (user_id, job_id).
+  const id = deterministicId(userId, jobId);
+  const existing = await getRow(userId, "jobUserStates", id);
+  const row = await saveRow(userId, "jobUserStates", id, {
+    ...(existing ?? {}),
+    user_id: userId,
+    job_id: jobId,
+    state,
+    notes: notes?.trim() || null,
+  });
+  if (!row) throw new AppError("INTERNAL_ERROR", "Could not save job state.");
+  return String(row.state) as JobUserState;
 }

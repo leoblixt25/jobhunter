@@ -1,7 +1,6 @@
 import "server-only";
 
-import { googleAI } from "@genkit-ai/google-genai";
-import { genkit, type Genkit } from "genkit";
+import { zodToJsonSchema } from "zod-to-json-schema";
 import { getServerEnv } from "@/env";
 import { AppError } from "@/lib/errors";
 import type {
@@ -10,26 +9,21 @@ import type {
   StructuredGenerationResult,
 } from "./provider";
 
-let ai: Genkit | null = null;
+const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
-function getGenkit(): Genkit {
-  const env = getServerEnv();
-  if (!env.GEMINI_API_KEY) {
-    throw new AppError(
-      "PRECONDITION_FAILED",
-      "AI extraction is not configured. Set GEMINI_API_KEY on the server.",
-    );
-  }
-  if (!ai) {
-    ai = genkit({
-      plugins: [googleAI({ apiKey: env.GEMINI_API_KEY })],
-      model: googleAI.model(env.AI_MODEL_EXTRACTION),
-    });
-  }
-  return ai;
+function jsonSchemaFor(
+  schema: StructuredGenerationInput["schema"],
+): Record<string, unknown> {
+  const converted = zodToJsonSchema(schema, { $refStrategy: "none" }) as Record<
+    string,
+    unknown
+  >;
+  delete converted.$schema;
+  delete converted.definitions;
+  return converted;
 }
 
-/** Genkit + Gemini implementation of the provider-neutral AI facade. */
+/** Gemini REST implementation of the provider-neutral AI facade (Workers-compatible). */
 export class GeminiProvider implements AIProvider {
   readonly providerId = "gemini";
 
@@ -38,22 +32,59 @@ export class GeminiProvider implements AIProvider {
   ): Promise<StructuredGenerationResult<T>> {
     const env = getServerEnv();
     const modelId = input.model ?? env.AI_MODEL_EXTRACTION;
-    const genkitClient = getGenkit();
+    if (!env.GEMINI_API_KEY) {
+      throw new AppError(
+        "PRECONDITION_FAILED",
+        "AI extraction is not configured. Set GEMINI_API_KEY on the server.",
+      );
+    }
+
+    const url = `${GEMINI_API_BASE}/models/${encodeURIComponent(modelId)}:generateContent`;
+    const body = {
+      systemInstruction: { parts: [{ text: input.system }] },
+      contents: [{ role: "user", parts: [{ text: input.prompt }] }],
+      generationConfig: {
+        temperature: input.temperature ?? 0,
+        responseMimeType: "application/json",
+        responseSchema: jsonSchemaFor(input.schema),
+      },
+    };
 
     try {
-      const response = await genkitClient.generate({
-        model: googleAI.model(modelId),
-        system: input.system,
-        prompt: input.prompt,
-        output: { schema: input.schema },
-        config: { temperature: input.temperature ?? 0 },
-        abortSignal: AbortSignal.timeout(env.AI_TIMEOUT_MS),
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": env.GEMINI_API_KEY,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(env.AI_TIMEOUT_MS),
       });
-
+      if (!response.ok) {
+        throw new Error(`Gemini API responded with ${response.status}`);
+      }
+      const payload = (await response.json()) as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: string }> };
+          finishReason?: string;
+        }>;
+      };
+      const candidate = payload.candidates?.[0];
+      const text = candidate?.content?.parts
+        ?.map((part) => part.text ?? "")
+        .join("")
+        .trim();
+      if (!text) {
+        throw new Error("Gemini API returned no content");
+      }
+      const parsed = input.schema.safeParse(JSON.parse(text));
+      if (!parsed.success) {
+        throw new Error("Gemini response did not match the expected schema");
+      }
       return {
-        data: (response.output as T | undefined) ?? null,
+        data: parsed.data as T,
         model: modelId,
-        finishReason: response.finishReason,
+        finishReason: candidate?.finishReason,
       };
     } catch (error) {
       if (error instanceof AppError) throw error;

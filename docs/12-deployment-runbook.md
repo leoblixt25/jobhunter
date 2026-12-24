@@ -12,7 +12,7 @@ This Phase 10 runbook defines the intended GitHub → Firebase App Hosting relea
 
 | Blocker | Impact | Required action |
 |---|---|---|
-| No real `DATABASE_URL` migration run | Schema correctness and connectivity unverified | Run `DATABASE_URL=... npm run db:migrate` against each target PostgreSQL DB (e.g. Neon/Supabase free TLS); record output. |
+| Firestore Admin credentials not configured in Cloudflare | App database unreachable | Set `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` as Worker secrets; Firestore must be enabled in `jobhunter-583de`. Keep `firestore.rules` deny-all for direct clients. |
 | No valid `GEMINI_API_KEY` confirmed | AI extraction/generation cannot be production-smoke-tested | Add env-specific server secret; run a grounded AI smoke test. |
 | Cloudflare account/env vars not configured | No live Worker runtime for Next.js API routes | Connect `leoblixt25/jobhunter` to Cloudflare Workers CI and set vars/secrets in Section 3.1. |
 | Firebase Auth authorized domains not updated for Cloudflare | Google sign-in popup fails on the Workers domain | Add `<worker>.workers.dev` / custom domain in Firebase Console → Authentication → Settings → Authorized domains. |
@@ -24,11 +24,11 @@ This Phase 10 runbook defines the intended GitHub → Firebase App Hosting relea
 
 Use separate Firebase projects and resources for every environment. The repository currently documents only `jobhunter-583de`; do not reuse it for all three stages.
 
-| Stage | Firebase project | Branch/source | PostgreSQL | Storage bucket | Secrets |
+| Stage | Firebase project | Branch/source | Firestore database | Storage bucket | Secrets |
 |---|---|---|---|---|---|
-| Dev | `<jobhunter-dev>` | feature branches / dev | dedicated dev DB | dev bucket | dev-only Secret Manager values |
-| Staging | `<jobhunter-staging>` | `staging` or protected pre-release ref | dedicated staging DB | staging bucket | staging-only Secret Manager values |
-| Production | `<jobhunter-prod>` | `main` | dedicated prod DB | prod bucket | prod-only Secret Manager values |
+| Dev | `<jobhunter-dev>` | feature branches / dev | dedicated dev Firestore | dev bucket | dev-only Worker secrets |
+| Staging | `<jobhunter-staging>` | `staging` or protected pre-release ref | dedicated staging Firestore | staging bucket | staging-only Worker secrets |
+| Production | `jobhunter-583de` | `main` | `(default)` Firestore in `jobhunter-583de` | `jobhunter-583de.firebasestorage.app` | prod-only Worker secrets |
 
 Rules:
 
@@ -49,11 +49,11 @@ Firebase Hosting at `https://jobhunter-583de.web.app` serves static files only a
 2. Set Cloudflare **public variables** (plain text):
    `NEXT_PUBLIC_APP_NAME`, `NEXT_PUBLIC_APP_URL` and `APP_URL` (the Workers URL), `NEXT_PUBLIC_FIREBASE_API_KEY`, `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`, `NEXT_PUBLIC_FIREBASE_PROJECT_ID`, `NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET`, `NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID`, `NEXT_PUBLIC_FIREBASE_APP_ID`, `NEXT_PUBLIC_USE_FIREBASE_EMULATORS=false`.
 3. Set Cloudflare **secrets** (encrypted, server-only):
-   `DATABASE_URL`, `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`, `GEMINI_API_KEY`, and `INTERNAL_TASK_TOKEN` if internal endpoints are used.
-4. In Firebase Console → Authentication → Settings → **Authorized domains**, add `<worker>.workers.dev` (or your custom domain) so Google sign-in works on the deployed URL.
-5. Run migrations against the target PostgreSQL database: `DATABASE_URL="<db-url>" npm run db:migrate`. Use a PostgreSQL host reachable over TLS from Workers (e.g. Neon/Supabase free tier); `src/lib/db/client.ts` uses a single-use `pg` pool in the Workers runtime because sockets cannot be reused across requests.
-6. Deploy from `main` (`npm run cf:deploy` or Cloudflare GitHub CI) and run the Section 7.5 smoke checklist against the Workers URL.
-7. In Firebase Console → Storage, provision the default bucket `jobhunter-583de.firebasestorage.app` if it does not exist, and deploy user-scoped production `storage.rules` before enabling uploads/downloads. Keep `firestore.rules` deny-all: **Cloud Firestore is not used by this application** — PostgreSQL (`DATABASE_URL`, migrations `001`–`009`) is the system of record; Firebase provides Auth and Storage only.
+   `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`, `FIREBASE_STORAGE_BUCKET`, `GEMINI_API_KEY`, and `INTERNAL_TASK_TOKEN` if internal endpoints are used. `DATABASE_URL` is no longer required.
+4. In Firebase Console → Firestore Database, create the `(default)` database in `jobhunter-583de` if it does not exist. The app stores all user data under `users/{uid}/{collection}/{docId}` plus global `users`, `auditEvents`, and `automationLocks` collections (`src/lib/db/firestore.ts`). The logical schema mirrors the historical `src/lib/db/migrations/001`–`009` SQL files; no SQL migrations are run. Keep `firestore.rules` deny-all for direct clients — the Worker uses Admin service-account credentials via the `workerd`-compatible Firestore REST v1 transport in `src/lib/db/firestore-rest.ts`, with server-derived `user_id` ownership checks on every operation.
+5. In Firebase Console → Authentication → Settings → **Authorized domains**, add `<worker>.workers.dev` (or your custom domain) so Google sign-in works on the deployed URL.
+6. In Firebase Console → Storage, provision the default bucket `jobhunter-583de.firebasestorage.app` if it does not exist, and deploy user-scoped production `storage.rules` before enabling uploads/downloads.
+7. Deploy from `main` (`npm run cf:deploy` or Cloudflare GitHub CI) and run the Section 7.5 smoke checklist against the Workers URL.
 8. `firebase deploy` on Spark only pushes `storage.rules`/`firestore.rules`; it does **not** deploy the app. Keep `AUTOMATION_ENABLED=false` until a scheduler is configured.
 
 ## 4. CI/CD state
@@ -109,8 +109,7 @@ Deployment automation is **not yet configured** in this repository. Add a deploy
 | Variable | Type | Storage | Notes |
 |---|---|---|---|
 | `NEXT_PUBLIC_FIREBASE_*` | Public client config | App Hosting standard env / `apphosting.yaml` | Safe to be in browser bundle; must match project. |
-| `DATABASE_URL` | Secret | Secret Manager / App Hosting secret config | Per-environment DB; required by `npm run db:migrate`. |
-| `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` | Secret | Secret Manager / App Hosting secret config | Use a dedicated service account per environment. |
+| `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` | Secret | Cloudflare Worker secrets | Dedicated service account per environment; grants Firestore, Auth, and Storage Admin access. |
 | `GEMINI_API_KEY` | Secret | Secret Manager / App Hosting secret config | Server-only; confirm validity before AI smoke test. |
 | `INTERNAL_TASK_TOKEN` | Secret | Secret Manager / Functions config | Do not expose to client; rotate if leaked. |
 | Connector credentials | Secret | Secret Manager / connector config references | Only for documented, authorized integrations. |
@@ -129,15 +128,14 @@ Rotation: create new secret version → update backend/function reference → re
 - [ ] Feature flags reviewed; `mock` provider and auto-submission disabled unless explicitly authorized.
 - [ ] Budget alerts and error alerts active.
 
-### 7.2 Database migration
+### 7.2 Database setup (Cloud Firestore)
 
-For each target environment, using that environment's secret reference:
+Firestore is schemaless and requires no SQL migration run. Before rollout, confirm for each environment:
 
-```bash
-DATABASE_URL="<environment-database-url>" npm run db:migrate
-```
-
-Record the applied/skipped migration filenames and output in the deployment log. Do not run ad-hoc production SQL except during a logged emergency.
+- Firestore `(default)` database exists in the selected Firebase project.
+- Firebase Admin service-account secrets are set on the Worker and can read/write Firestore.
+- `firestore.rules` remains deny-all for direct clients; all tenant isolation is enforced server-side in `src/lib/db/repositories/*`.
+- Collection layout follows `USER_COLLECTIONS` / `GlobalCollection` in `src/lib/db/firestore.ts` (logical schema documented in `src/lib/db/migrations/001`–`009`).
 
 ### 7.3 Staging rollout
 
@@ -186,8 +184,8 @@ Roll back if any of the following occur after rollout: elevated 5xx/401/403 anom
 
 Requirements before production:
 
-- Enable Cloud SQL automated backups and point-in-time recovery where supported.
-- Take a pre-deployment backup for every production migration.
+- Schedule Firestore managed backups / exports for every production environment.
+- Take a pre-deployment Firestore export before any destructive data operation.
 - Back up or version user document storage; verify object paths remain tenant-scoped on restore.
 - Store backup configuration and retention in the environment's settings, not in source files.
 - Perform a staging restore drill and record RPO/RTO results.

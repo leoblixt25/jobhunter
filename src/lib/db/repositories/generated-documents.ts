@@ -1,7 +1,15 @@
 import "server-only";
 
-import { randomUUID } from "node:crypto";
-import { query, transaction } from "@/lib/db/client";
+import {
+  deterministicId,
+  getRow,
+  listRows,
+  newId,
+  nowIso,
+  saveRow,
+  withTransaction,
+  type Row,
+} from "@/lib/db/firestore";
 import { AppError } from "@/lib/errors";
 import type {
   DocumentArtifactType,
@@ -10,8 +18,6 @@ import type {
   GeneratedContent,
   SourceFactSnapshot,
 } from "@/lib/validation/document-generation";
-
-type Row = Record<string, unknown>;
 
 export type GeneratedDocumentStatus = "draft" | "approved" | "archived";
 export type GeneratedDocumentOrigin = "ai" | "user_edit";
@@ -139,11 +145,23 @@ function toExport(row: Row): GeneratedDocumentExport {
   };
 }
 
-const SUMMARY_SELECT = `
-  SELECT g.*, j.title AS job_title, j.employer AS job_employer
-  FROM generated_documents g
-  JOIN jobs j ON j.id = g.job_id AND j.user_id = g.user_id
-`;
+async function attachJobSummary(
+  userId: string,
+  rows: Row[],
+): Promise<GeneratedDocumentSummary[]> {
+  const jobs = await listRows(userId, "jobs");
+  const jobsById = new Map(jobs.map((job) => [String(job.id), job]));
+  return rows
+    .filter((row) => jobsById.has(String(row.job_id)))
+    .map((row) => {
+      const job = jobsById.get(String(row.job_id));
+      return toSummary({
+        ...row,
+        job_title: job?.title,
+        job_employer: job?.employer,
+      });
+    });
+}
 
 export async function findGeneratedDocumentByInputHash(input: {
   userId: string;
@@ -153,20 +171,18 @@ export async function findGeneratedDocumentByInputHash(input: {
   templateId: DocumentTemplateId;
   inputHash: string;
 }): Promise<GeneratedDocumentRecord | null> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM generated_documents
-      WHERE user_id = $1 AND job_id = $2 AND artifact_type = $3
-        AND language = $4 AND template_id = $5 AND input_hash = $6
-      ORDER BY version DESC LIMIT 1`,
-    [
-      input.userId,
-      input.jobId,
-      input.artifactType,
-      input.language,
-      input.templateId,
-      input.inputHash,
-    ],
-  );
+  const rows = await listRows(input.userId, "generatedDocuments", {
+    where: {
+      job_id: input.jobId,
+      artifact_type: input.artifactType,
+      language: input.language,
+      template_id: input.templateId,
+      input_hash: input.inputHash,
+    },
+    orderBy: "version",
+    direction: "desc",
+    limit: 1,
+  });
   return rows[0] ? toRecord(rows[0]) : null;
 }
 
@@ -174,12 +190,9 @@ export async function getGeneratedDocument(
   userId: string,
   generationId: string,
 ): Promise<GeneratedDocumentRecord> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM generated_documents WHERE id = $1 AND user_id = $2`,
-    [generationId, userId],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Generated document not found.");
-  return toRecord(rows[0]);
+  const row = await getRow(userId, "generatedDocuments", generationId);
+  if (!row) throw new AppError("NOT_FOUND", "Generated document not found.");
+  return toRecord(row);
 }
 
 export async function listGeneratedDocuments(
@@ -191,35 +204,31 @@ export async function listGeneratedDocuments(
     offset?: number;
   } = {},
 ): Promise<{ items: GeneratedDocumentSummary[]; total: number }> {
-  const conditions = ["g.user_id = $1"];
-  const values: unknown[] = [userId];
-  function param(value: unknown): string {
-    values.push(value);
-    return `$${values.length}`;
-  }
-  if (filters.jobId) conditions.push(`g.job_id = ${param(filters.jobId)}`);
-  if (filters.artifactType)
-    conditions.push(`g.artifact_type = ${param(filters.artifactType)}`);
+  const where: Record<string, unknown> = {};
+  if (filters.jobId) where.job_id = filters.jobId;
+  if (filters.artifactType) where.artifact_type = filters.artifactType;
+  const limit = filters.limit ?? 50;
+  const offset = filters.offset ?? 0;
 
-  const where = conditions.join(" AND ");
-  const limit = param(filters.limit ?? 50);
-  const offset = param(filters.offset ?? 0);
-  const [items, count] = await Promise.all([
-    query<Row>(
-      `${SUMMARY_SELECT} WHERE ${where} ORDER BY g.created_at DESC, g.version DESC
-       LIMIT ${limit} OFFSET ${offset}`,
-      values,
-    ),
-    query<Row>(
-      `SELECT count(*)::int AS total FROM generated_documents g WHERE ${where}`,
-      values,
-    ),
+  const [rows, jobs] = await Promise.all([
+    listRows(userId, "generatedDocuments", { where }),
+    listRows(userId, "jobs"),
   ]);
-
-  return {
-    items: items.rows.map(toSummary),
-    total: Number(count.rows[0]?.total ?? 0),
-  };
+  const jobsById = new Map(jobs.map((job) => [String(job.id), job]));
+  const joined: Row[] = rows
+    .filter((row) => jobsById.has(String(row.job_id)))
+    .map((row) => ({
+      ...row,
+      job_title: jobsById.get(String(row.job_id))?.title,
+      job_employer: jobsById.get(String(row.job_id))?.employer,
+    }));
+  joined.sort((a, b) => {
+    const created = String(b.created_at ?? "").localeCompare(String(a.created_at ?? ""));
+    if (created !== 0) return created;
+    return Number(b.version ?? 0) - Number(a.version ?? 0);
+  });
+  const items = joined.slice(offset, offset + limit).map(toSummary);
+  return { items, total: rows.length };
 }
 
 export async function listDocumentVersions(
@@ -231,14 +240,17 @@ export async function listDocumentVersions(
     templateId: DocumentTemplateId;
   },
 ): Promise<GeneratedDocumentSummary[]> {
-  const { rows } = await query<Row>(
-    `${SUMMARY_SELECT}
-      WHERE g.user_id = $1 AND g.job_id = $2 AND g.artifact_type = $3
-        AND g.language = $4 AND g.template_id = $5
-      ORDER BY g.version DESC`,
-    [userId, input.jobId, input.artifactType, input.language, input.templateId],
-  );
-  return rows.map(toSummary);
+  const rows = await listRows(userId, "generatedDocuments", {
+    where: {
+      job_id: input.jobId,
+      artifact_type: input.artifactType,
+      language: input.language,
+      template_id: input.templateId,
+    },
+    orderBy: "version",
+    direction: "desc",
+  });
+  return attachJobSummary(userId, rows);
 }
 
 export async function createGeneratedDocument(input: {
@@ -259,64 +271,54 @@ export async function createGeneratedDocument(input: {
   origin?: GeneratedDocumentOrigin;
   parentGenerationId?: string | null;
 }): Promise<GeneratedDocumentRecord> {
-  return transaction(async (client) => {
-    const versionRow = await client.query<Row>(
-      `SELECT COALESCE(MAX(version), 0) + 1 AS version
-       FROM generated_documents
-       WHERE user_id = $1 AND job_id = $2 AND artifact_type = $3
-         AND language = $4 AND template_id = $5`,
-      [input.userId, input.jobId, input.artifactType, input.language, input.templateId],
-    );
-    const version = Number(versionRow.rows[0]?.version ?? 1);
-    const id = randomUUID();
-    const { rows } = await client.query<Row>(
-      `INSERT INTO generated_documents (
-         id, user_id, job_id, artifact_type, language, template_id, version, status,
-         origin, parent_generation_id, content, source_fact_ids, source_facts,
-         ai_generation_run_id, provider, model, prompt_version, input_hash,
-         warnings, unverified_edits
-       ) VALUES (
-         $1,$2,$3,$4,$5,$6,$7,'draft',$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,
-         $13,$14,$15,$16,$17,$18::jsonb,$19
-       ) RETURNING *`,
-      [
-        id,
-        input.userId,
-        input.jobId,
-        input.artifactType,
-        input.language,
-        input.templateId,
-        version,
-        input.origin ?? "ai",
-        input.parentGenerationId ?? null,
-        JSON.stringify(input.content),
-        JSON.stringify(input.sourceFacts.map((fact) => fact.id)),
-        JSON.stringify(input.sourceFacts),
-        input.aiGenerationRunId,
-        input.provider,
-        input.model,
-        input.promptVersion,
-        input.inputHash,
-        JSON.stringify(input.warnings),
-        input.unverifiedEdits ?? false,
-      ],
-    );
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-       VALUES ($1, 'generated_document.created', 'generated_document', $2, $3::jsonb)`,
-      [
-        input.userId,
-        id,
-        JSON.stringify({
-          artifactType: input.artifactType,
-          language: input.language,
-          templateId: input.templateId,
-          version,
-          origin: input.origin ?? "ai",
-        }),
-      ],
-    );
-    return toRecord(rows[0]);
+  return withTransaction(async (tx) => {
+    const existing = await tx.list(input.userId, "generatedDocuments", {
+      where: {
+        job_id: input.jobId,
+        artifact_type: input.artifactType,
+        language: input.language,
+        template_id: input.templateId,
+      },
+    });
+    const version =
+      existing.reduce((max, row) => Math.max(max, Number(row.version ?? 0)), 0) + 1;
+    const id = newId();
+    const now = nowIso();
+    const row: Row = {
+      user_id: input.userId,
+      job_id: input.jobId,
+      artifact_type: input.artifactType,
+      language: input.language,
+      template_id: input.templateId,
+      version,
+      status: "draft",
+      origin: input.origin ?? "ai",
+      parent_generation_id: input.parentGenerationId ?? null,
+      content: input.content,
+      source_fact_ids: input.sourceFacts.map((fact) => fact.id),
+      source_facts: input.sourceFacts,
+      ai_generation_run_id: input.aiGenerationRunId,
+      provider: input.provider,
+      model: input.model,
+      prompt_version: input.promptVersion,
+      input_hash: input.inputHash,
+      warnings: input.warnings,
+      unverified_edits: input.unverifiedEdits ?? false,
+      approved_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+
+    tx.set(input.userId, "generatedDocuments", id, row);
+    tx.logAudit(input.userId, "generated_document.created", "generated_document", {
+      entity_id: id,
+      artifactType: input.artifactType,
+      language: input.language,
+      templateId: input.templateId,
+      version,
+      origin: input.origin ?? "ai",
+    });
+    return toRecord({ ...row, id });
   });
 }
 
@@ -328,7 +330,7 @@ export async function createEditedVersion(input: {
   unverifiedEdits: boolean;
 }): Promise<GeneratedDocumentRecord> {
   const { parent } = input;
-  const nonce = randomUUID();
+  const nonce = newId();
   return createGeneratedDocument({
     userId: input.userId,
     jobId: parent.jobId,
@@ -353,28 +355,20 @@ export async function approveGeneratedDocument(
   userId: string,
   generationId: string,
 ): Promise<GeneratedDocumentRecord> {
-  return transaction(async (client) => {
-    const { rows } = await client.query<Row>(
-      `UPDATE generated_documents
-       SET status = 'approved', approved_at = now(), updated_at = now()
-       WHERE id = $1 AND user_id = $2 AND status <> 'archived'
-       RETURNING *`,
-      [generationId, userId],
-    );
-    if (!rows[0]) throw new AppError("NOT_FOUND", "Generated document not found.");
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-       VALUES ($1, 'generated_document.approved', 'generated_document', $2, $3::jsonb)`,
-      [
-        userId,
-        generationId,
-        JSON.stringify({
-          version: Number(rows[0].version),
-          unverifiedEdits: Boolean(rows[0].unverified_edits),
-        }),
-      ],
-    );
-    return toRecord(rows[0]);
+  return withTransaction(async (tx) => {
+    const existing = await tx.get(userId, "generatedDocuments", generationId);
+    if (!existing || existing.status === "archived") {
+      throw new AppError("NOT_FOUND", "Generated document not found.");
+    }
+    const approvedAt = nowIso();
+    const patch = { status: "approved", approved_at: approvedAt, updated_at: approvedAt };
+    tx.update(userId, "generatedDocuments", generationId, patch);
+    tx.logAudit(userId, "generated_document.approved", "generated_document", {
+      entity_id: generationId,
+      version: Number(existing.version),
+      unverifiedEdits: Boolean(existing.unverified_edits),
+    });
+    return toRecord({ ...existing, ...patch });
   });
 }
 
@@ -384,12 +378,14 @@ export async function findExport(
   format: ExportFormat,
   contentHash: string,
 ): Promise<GeneratedDocumentExport | null> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM generated_document_exports
-      WHERE user_id = $1 AND generation_id = $2 AND format = $3 AND content_hash = $4
-      LIMIT 1`,
-    [userId, generationId, format, contentHash],
-  );
+  const rows = await listRows(userId, "generatedDocumentExports", {
+    where: {
+      generation_id: generationId,
+      format,
+      content_hash: contentHash,
+    },
+    limit: 1,
+  });
   return rows[0] ? toExport(rows[0]) : null;
 }
 
@@ -404,24 +400,22 @@ export async function createExport(input: {
   sizeBytes: number;
   sha256: string;
 }): Promise<GeneratedDocumentExport> {
-  const id = randomUUID();
-  const { rows } = await query<Row>(
-    `INSERT INTO generated_document_exports (
-       id, user_id, generation_id, format, content_hash, storage_path,
-       file_name, mime_type, size_bytes, sha256
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-    [
-      id,
-      input.userId,
-      input.generationId,
-      input.format,
-      input.contentHash,
-      input.storagePath,
-      input.fileName,
-      input.mimeType,
-      input.sizeBytes,
-      input.sha256,
-    ],
+  const id = deterministicId(
+    input.userId,
+    input.generationId,
+    input.format,
+    input.contentHash,
   );
-  return toExport(rows[0]);
+  const row = await saveRow(input.userId, "generatedDocumentExports", id, {
+    user_id: input.userId,
+    generation_id: input.generationId,
+    format: input.format,
+    content_hash: input.contentHash,
+    storage_path: input.storagePath,
+    file_name: input.fileName,
+    mime_type: input.mimeType,
+    size_bytes: input.sizeBytes,
+    sha256: input.sha256,
+  });
+  return toExport(row);
 }

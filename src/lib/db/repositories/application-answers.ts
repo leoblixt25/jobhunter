@@ -1,15 +1,20 @@
 import "server-only";
 
-import { randomUUID } from "node:crypto";
-import { query, transaction } from "@/lib/db/client";
 import { AppError } from "@/lib/errors";
+import {
+  deterministicId,
+  getRow,
+  listRows,
+  newId,
+  nowIso,
+  withTransaction,
+  type Row,
+} from "@/lib/db/firestore";
 import type {
   AnswerContent,
   QaSourceFact,
   QuestionCategory,
 } from "@/lib/validation/application-qa";
-
-type Row = Record<string, unknown>;
 
 export type AnswerStatus = "draft" | "needs_user_input" | "approved" | "archived";
 export type AnswerOrigin = "ai" | "user_edit" | "library";
@@ -139,31 +144,40 @@ export async function findAnswerByInputHash(input: {
   questionKey: string;
   inputHash: string;
 }): Promise<ApplicationAnswerRecord | null> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM application_answers
-      WHERE user_id = $1 AND job_id = $2 AND question_key = $3 AND input_hash = $4
-      ORDER BY version DESC LIMIT 1`,
-    [input.userId, input.jobId, input.questionKey, input.inputHash],
-  );
-  return rows[0] ? toAnswer(rows[0]) : null;
+  const rows = await listRows(input.userId, "applicationAnswers", {
+    where: {
+      job_id: input.jobId,
+      question_key: input.questionKey,
+      input_hash: input.inputHash,
+    },
+  });
+  const sorted = rows.sort((a, b) => {
+    const createdCmp = String(b.created_at ?? "").localeCompare(
+      String(a.created_at ?? ""),
+    );
+    if (createdCmp !== 0) return createdCmp;
+    return Number(b.version ?? 0) - Number(a.version ?? 0);
+  });
+  return sorted[0] ? toAnswer(sorted[0]) : null;
 }
 
 export async function findLibraryAnswer(
   userId: string,
   questionKey: string,
 ): Promise<AnswerLibraryEntry | null> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM answer_library WHERE user_id = $1 AND question_key = $2`,
-    [userId, questionKey],
+  const row = await getRow(
+    userId,
+    "answerLibrary",
+    deterministicId("answer_library", userId, questionKey),
   );
-  return rows[0] ? toLibraryEntry(rows[0]) : null;
+  return row ? toLibraryEntry(row) : null;
 }
 
 export async function listLibrary(userId: string): Promise<AnswerLibraryEntry[]> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM answer_library WHERE user_id = $1 ORDER BY updated_at DESC`,
-    [userId],
-  );
+  const rows = await listRows(userId, "answerLibrary", {
+    orderBy: "updated_at",
+    direction: "desc",
+  });
   return rows.map(toLibraryEntry);
 }
 
@@ -171,25 +185,28 @@ export async function getAnswer(
   userId: string,
   answerId: string,
 ): Promise<ApplicationAnswerRecord> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM application_answers WHERE id = $1 AND user_id = $2`,
-    [answerId, userId],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Answer not found.");
-  return toAnswer(rows[0]);
+  const row = await getRow(userId, "applicationAnswers", answerId);
+  if (!row || String(row.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Answer not found.");
+  }
+  return toAnswer(row);
 }
 
 export async function listAnswers(
   userId: string,
   jobId: string,
 ): Promise<ApplicationAnswerRecord[]> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM application_answers
-      WHERE user_id = $1 AND job_id = $2
-      ORDER BY created_at DESC, version DESC`,
-    [userId, jobId],
-  );
-  return rows.map(toAnswer);
+  const rows = await listRows(userId, "applicationAnswers", {
+    where: { job_id: jobId },
+  });
+  const sorted = rows.sort((a, b) => {
+    const createdCmp = String(b.created_at ?? "").localeCompare(
+      String(a.created_at ?? ""),
+    );
+    if (createdCmp !== 0) return createdCmp;
+    return Number(b.version ?? 0) - Number(a.version ?? 0);
+  });
+  return sorted.map(toAnswer);
 }
 
 export async function createAnswerRecord(input: {
@@ -215,73 +232,60 @@ export async function createAnswerRecord(input: {
   status?: AnswerStatus;
   parentAnswerId?: string | null;
 }): Promise<ApplicationAnswerRecord> {
-  return transaction(async (client) => {
-    const versionRow = await client.query<Row>(
-      `SELECT COALESCE(MAX(version), 0) + 1 AS version
-       FROM application_answers
-       WHERE user_id = $1 AND job_id = $2 AND question_key = $3`,
-      [input.userId, input.jobId, input.questionKey],
-    );
-    const version = Number(versionRow.rows[0]?.version ?? 1);
-    const id = randomUUID();
+  return withTransaction(async (tx) => {
+    const existing = await tx.list(input.userId, "applicationAnswers", {
+      where: {
+        job_id: input.jobId,
+        question_key: input.questionKey,
+      },
+    });
+    const version =
+      existing.reduce((max, row) => Math.max(max, Number(row.version ?? 0)), 0) + 1;
+    const id = newId();
+    const now = nowIso();
     const status = input.status ?? (input.needsUserInput ? "needs_user_input" : "draft");
-    const approvedAt = status === "approved" ? new Date() : null;
-    const { rows } = await client.query<Row>(
-      `INSERT INTO application_answers (
-         id, user_id, job_id, question_text, question_key, category, status, origin,
-         version, parent_answer_id, content, evidence_fact_ids, source_facts,
-         missing_facts, rationale, warnings, confidence, needs_user_input,
-         legal_significance, ai_generation_run_id, provider, model, prompt_version,
-         input_hash, approved_at
-       ) VALUES (
-         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,
-         $14::jsonb,$15::jsonb,$16::jsonb,$17,$18,$19,$20,$21,$22,$23,$24,$25
-       ) RETURNING *`,
-      [
-        id,
-        input.userId,
-        input.jobId,
-        input.questionText,
-        input.questionKey,
-        input.category,
-        status,
-        input.origin ?? "ai",
-        version,
-        input.parentAnswerId ?? null,
-        JSON.stringify(input.content),
-        JSON.stringify(input.content.evidenceFactIds),
-        JSON.stringify(input.sourceFacts),
-        JSON.stringify(input.missingFacts),
-        JSON.stringify(input.rationale),
-        JSON.stringify(input.warnings),
-        input.confidence,
-        input.needsUserInput,
-        input.legalSignificance,
-        input.aiGenerationRunId,
-        input.provider,
-        input.model,
-        input.promptVersion,
-        input.inputHash,
-        approvedAt,
-      ],
-    );
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-       VALUES ($1, 'application_answer.created', 'application_answer', $2, $3::jsonb)`,
-      [
-        input.userId,
-        id,
-        JSON.stringify({
-          category: input.category,
-          version,
-          origin: input.origin ?? "ai",
-          status,
-          needsUserInput: input.needsUserInput,
-          legalSignificance: input.legalSignificance,
-        }),
-      ],
-    );
-    return toAnswer(rows[0]);
+    const approvedAt = status === "approved" ? now : null;
+    const row: Row = {
+      id,
+      user_id: input.userId,
+      job_id: input.jobId,
+      question_text: input.questionText,
+      question_key: input.questionKey,
+      category: input.category,
+      status,
+      origin: input.origin ?? "ai",
+      version,
+      parent_answer_id: input.parentAnswerId ?? null,
+      content: input.content,
+      evidence_fact_ids: input.content.evidenceFactIds,
+      source_facts: input.sourceFacts,
+      missing_facts: input.missingFacts,
+      rationale: input.rationale,
+      warnings: input.warnings,
+      confidence: input.confidence,
+      needs_user_input: input.needsUserInput,
+      legal_significance: input.legalSignificance,
+      ai_generation_run_id: input.aiGenerationRunId,
+      provider: input.provider,
+      model: input.model,
+      prompt_version: input.promptVersion,
+      input_hash: input.inputHash,
+      approved_at: approvedAt,
+      created_at: now,
+      updated_at: now,
+    };
+
+    tx.set(input.userId, "applicationAnswers", id, row);
+    tx.logAudit(input.userId, "application_answer.created", "application_answer", {
+      entityId: id,
+      category: input.category,
+      version,
+      origin: input.origin ?? "ai",
+      status,
+      needsUserInput: input.needsUserInput,
+      legalSignificance: input.legalSignificance,
+    });
+    return toAnswer(row);
   });
 }
 
@@ -313,7 +317,7 @@ export async function createEditedAnswerVersion(input: {
     provider: parent.provider,
     model: parent.model,
     promptVersion: parent.promptVersion,
-    inputHash: randomUUID(),
+    inputHash: newId(),
     origin: "user_edit",
     parentAnswerId: parent.id,
   });
@@ -323,58 +327,52 @@ export async function approveAnswer(
   userId: string,
   answerId: string,
 ): Promise<ApplicationAnswerRecord> {
-  return transaction(async (client) => {
-    const { rows } = await client.query<Row>(
-      `UPDATE application_answers
-       SET status = 'approved', approved_at = now(), updated_at = now()
-       WHERE id = $1 AND user_id = $2 AND status <> 'archived'
-       RETURNING *`,
-      [answerId, userId],
-    );
-    if (!rows[0]) throw new AppError("NOT_FOUND", "Answer not found.");
-    const answer = toAnswer(rows[0]);
+  return withTransaction(async (tx) => {
+    const existing = await tx.get(userId, "applicationAnswers", answerId);
+    if (
+      !existing ||
+      String(existing.user_id) !== userId ||
+      existing.status === "archived"
+    ) {
+      throw new AppError("NOT_FOUND", "Answer not found.");
+    }
 
-    await client.query(
-      `INSERT INTO answer_library (
-         id, user_id, question_key, question_text, category, answer_text,
-         evidence_fact_ids, source_facts, answer_id, use_count
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,1)
-       ON CONFLICT (user_id, question_key) DO UPDATE SET
-         question_text = EXCLUDED.question_text,
-         category = EXCLUDED.category,
-         answer_text = EXCLUDED.answer_text,
-         evidence_fact_ids = EXCLUDED.evidence_fact_ids,
-         source_facts = EXCLUDED.source_facts,
-         answer_id = EXCLUDED.answer_id,
-         use_count = answer_library.use_count + 1,
-         updated_at = now()`,
-      [
-        randomUUID(),
-        userId,
-        answer.questionKey,
-        answer.questionText,
-        answer.category,
-        answer.content.text,
-        JSON.stringify(answer.content.evidenceFactIds),
-        JSON.stringify(answer.sourceFacts),
-        answer.id,
-      ],
-    );
+    const now = nowIso();
+    const updated: Row = {
+      ...existing,
+      status: "approved",
+      approved_at: now,
+      updated_at: now,
+    };
+    const answer = toAnswer(updated);
+    const libraryId = deterministicId("answer_library", userId, answer.questionKey);
+    const existingLibrary = await tx.get(userId, "answerLibrary", libraryId);
 
-    await client.query(
-      `INSERT INTO audit_events (user_id, event_type, entity_type, entity_id, payload)
-       VALUES ($1, 'application_answer.approved', 'application_answer', $2, $3::jsonb)`,
-      [
-        userId,
-        answerId,
-        JSON.stringify({
-          version: answer.version,
-          category: answer.category,
-          legalSignificance: answer.legalSignificance,
-          confidence: answer.confidence,
-        }),
-      ],
-    );
+    // Writes after reads.
+    tx.set(userId, "applicationAnswers", answerId, updated);
+    tx.set(userId, "answerLibrary", libraryId, {
+      ...(existingLibrary ?? {}),
+      id: libraryId,
+      user_id: userId,
+      question_key: answer.questionKey,
+      question_text: answer.questionText,
+      category: answer.category,
+      answer_text: answer.content.text,
+      evidence_fact_ids: answer.content.evidenceFactIds,
+      source_facts: answer.sourceFacts,
+      answer_id: answer.id,
+      use_count: Number(existingLibrary?.use_count ?? 0) + 1,
+      created_at: existingLibrary?.created_at ?? now,
+      updated_at: now,
+    });
+    tx.logAudit(userId, "application_answer.approved", "application_answer", {
+      entityId: answerId,
+      version: answer.version,
+      category: answer.category,
+      legalSignificance: answer.legalSignificance,
+      confidence: answer.confidence,
+    });
+
     return answer;
   });
 }

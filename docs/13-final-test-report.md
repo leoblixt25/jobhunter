@@ -55,9 +55,9 @@ These are automated unit/mocked-integration/local-E2E checks. Live database, sto
 
 | Item | Status | Why it blocks release |
 |---|---|---|
-| No real `DATABASE_URL` migration run | **BLOCKED** | Migration script requires a real PostgreSQL connection; schema application is unproven. |
+| Cloud Firestore database + Admin secrets not configured on Worker | **BLOCKED** | Firestore is reachable in `jobhunter-583de` with 0 collections; Admin credentials and live tenant-isolation checks are unverified. |
 | No valid `GEMINI_API_KEY` confirmed | **BLOCKED** | AI extraction/generation cannot be smoke-tested with a real provider. |
-| Cloudflare Workers (Free) runtime + secrets not configured (Firebase Spark) | **BLOCKED** | Spark cannot run the Next.js server; no Cloudflare deployment, PostgreSQL, env vars, or Firebase authorized domain for the deployed URL. |
+| Cloudflare Workers (Free) runtime + secrets not configured (Firebase Spark) | **BLOCKED** | Spark cannot run the Next.js server; no Cloudflare deployment, Firestore Admin secrets, Storage bucket, env vars, or Firebase authorized domain for the deployed URL. |
 | No real authorized submission connector configured | **BLOCKED** | `authorized_api` mode must remain unavailable; only assisted mode is safe. |
 | No deployment performed | **BLOCKED** | No staging/prod smoke, rollback, or monitoring evidence exists. |
 | Full account export and deletion workflow | NOT VERIFIED | User-scoped export, queued deletion requests, and internal-only processor are implemented; live data lifecycle drill has not been run. |
@@ -71,7 +71,7 @@ These are automated unit/mocked-integration/local-E2E checks. Live database, sto
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| Migrations fail or drift in real environment | High until run | High | Run migrations per environment; record output; forward-fix only. |
+| Firestore collection/ownership drift in real environment | High until live smoke | High | Verify server-derived `user_id` scoping and `firestore.rules` deny-all per environment; forward-fix only. |
 | AI feature fails or leaks prompt data | Medium | High | Confirm key/provider terms; minimize prompts; validate outputs; bundle scan. |
 | Unauthorized submission attempted | Medium | High | Keep assisted mode; never enable `mock`; require real authorization and approval. |
 | Cross-tenant data exposure | Low/Unknown | Critical | Live tenancy tests before GO; audit storage paths and signed URLs. |
@@ -81,7 +81,7 @@ These are automated unit/mocked-integration/local-E2E checks. Live database, sto
 ## 7. Release decision
 
 - **Verified:** static checks, unit/mocked-integration tests, production build, local E2E smoke at `32264f6`.
-- **Not verified:** real migrations, real AI provider, live integrations, environment separation, backups, observability, and deployment.
+- **Not verified:** live Firestore reads/writes and tenant isolation, real AI provider, live integrations, environment separation, backups, observability, and deployment.
 - **Decision:** **NO-GO for production** until all Section 5 blockers are closed and a post-deployment report is attached.
 
 ## 8. Report template for the next verification run
@@ -110,7 +110,7 @@ Copy and complete this section for staging/production sign-off.
 | Unit/integration | `npm test` | PASS / FAIL |  |  |
 | Build | `npm run build` | PASS / FAIL |  |  |
 | E2E | `npm run test:e2e` | PASS / FAIL |  |  |
-| Real DB migration | `DATABASE_URL=... npm run db:migrate` | PASS / FAIL |  |  |
+| Firestore live smoke + tenant isolation | Firebase Admin secrets on Worker; cross-user read/write attempt | PASS / FAIL |  |  |
 | AI smoke | valid server key; grounded fixture | PASS / FAIL |  |  |
 | Tenant isolation | live DB/storage cross-user attempt | PASS / FAIL |  |  |
 | Full export | account export drill | PASS / FAIL |  |  |

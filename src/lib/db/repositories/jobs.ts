@@ -1,7 +1,17 @@
-import "server-only";
+﻿import "server-only";
 
-import { randomUUID } from "node:crypto";
-import { query, transaction } from "@/lib/db/client";
+import {
+  deterministicId,
+  getRow,
+  listRows,
+  newId,
+  nowIso,
+  patchRow,
+  removeRow,
+  saveRow,
+  withTransaction,
+  type Row,
+} from "@/lib/db/firestore";
 import { AppError } from "@/lib/errors";
 import { makeJobDedupeKey } from "@/lib/jobs/normalise";
 import type {
@@ -13,8 +23,6 @@ import type {
   RemoteStatus,
   SourceConfig,
 } from "@/lib/jobs/types";
-
-type Row = Record<string, unknown>;
 
 export type JobSourceRecord = {
   id: string;
@@ -103,14 +111,23 @@ export function toJob(row: Row): JobRecord {
     preferredSkills: asJson<string[]>(row.preferred_skills, []),
     location: asString(row.location),
     remoteStatus: String(row.remote_status) as RemoteStatus,
-    salaryMin: row.salary_min === null ? null : Number(row.salary_min),
-    salaryMax: row.salary_max === null ? null : Number(row.salary_max),
+    salaryMin:
+      row.salary_min === null || row.salary_min === undefined
+        ? null
+        : Number(row.salary_min),
+    salaryMax:
+      row.salary_max === null || row.salary_max === undefined
+        ? null
+        : Number(row.salary_max),
     salaryCurrency: asString(row.salary_currency),
     salaryPeriod: asString(row.salary_period),
     salaryText: asString(row.salary_text),
     employmentType: asString(row.employment_type) as EmploymentType | null,
     experienceLevel: asString(row.experience_level),
-    experienceYears: row.experience_years === null ? null : Number(row.experience_years),
+    experienceYears:
+      row.experience_years === null || row.experience_years === undefined
+        ? null
+        : Number(row.experience_years),
     industry: asString(row.industry),
     postedAt: asString(row.posted_at),
     applicationDeadline: asString(row.application_deadline),
@@ -144,20 +161,24 @@ export async function createSource(input: {
   displayName: string;
   config: SourceConfig;
 }): Promise<JobSourceRecord> {
-  const id = randomUUID();
-  const { rows } = await query<Row>(
-    `INSERT INTO job_sources (id, user_id, provider, display_name, config)
-     VALUES ($1,$2,$3,$4,$5::jsonb) RETURNING *`,
-    [id, input.userId, input.provider, input.displayName, JSON.stringify(input.config)],
-  );
-  return toSource(rows[0]);
+  const id = newId();
+  const row = await saveRow(input.userId, "jobSources", id, {
+    user_id: input.userId,
+    provider: input.provider,
+    display_name: input.displayName,
+    config: input.config ?? {},
+    enabled: true,
+    last_synced_at: null,
+    last_error: null,
+  });
+  return toSource(row);
 }
 
 export async function listSources(userId: string): Promise<JobSourceRecord[]> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM job_sources WHERE user_id = $1 ORDER BY created_at DESC`,
-    [userId],
-  );
+  const rows = await listRows(userId, "jobSources", {
+    orderBy: "created_at",
+    direction: "desc",
+  });
   return rows.map(toSource);
 }
 
@@ -165,12 +186,11 @@ export async function getSource(
   userId: string,
   sourceId: string,
 ): Promise<JobSourceRecord> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM job_sources WHERE id = $1 AND user_id = $2`,
-    [sourceId, userId],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Job source not found.");
-  return toSource(rows[0]);
+  const row = await getRow(userId, "jobSources", sourceId);
+  if (!row || asString(row.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Job source not found.");
+  }
+  return toSource(row);
 }
 
 export async function setSourceEnabled(
@@ -178,21 +198,21 @@ export async function setSourceEnabled(
   sourceId: string,
   enabled: boolean,
 ): Promise<JobSourceRecord> {
-  const { rows } = await query<Row>(
-    `UPDATE job_sources SET enabled = $3, updated_at = now()
-     WHERE id = $1 AND user_id = $2 RETURNING *`,
-    [sourceId, userId, enabled],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Job source not found.");
-  return toSource(rows[0]);
+  const existing = await getRow(userId, "jobSources", sourceId);
+  if (!existing || asString(existing.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Job source not found.");
+  }
+  const row = await patchRow(userId, "jobSources", sourceId, { enabled });
+  if (!row) throw new AppError("NOT_FOUND", "Job source not found.");
+  return toSource(row);
 }
 
 export async function deleteSource(userId: string, sourceId: string): Promise<void> {
-  const { rowCount } = await query(
-    `DELETE FROM job_sources WHERE id = $1 AND user_id = $2`,
-    [sourceId, userId],
-  );
-  if (!rowCount) throw new AppError("NOT_FOUND", "Job source not found.");
+  const existing = await getRow(userId, "jobSources", sourceId);
+  if (!existing || asString(existing.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Job source not found.");
+  }
+  await removeRow(userId, "jobSources", sourceId);
 }
 
 export async function markSourceSync(
@@ -200,24 +220,31 @@ export async function markSourceSync(
   sourceId: string,
   error: string | null,
 ): Promise<void> {
-  await query(
-    `UPDATE job_sources
-     SET last_synced_at = now(), last_error = $3, updated_at = now()
-     WHERE id = $1 AND user_id = $2`,
-    [sourceId, userId, error],
-  );
+  const existing = await getRow(userId, "jobSources", sourceId);
+  if (!existing || asString(existing.user_id) !== userId) return;
+  await patchRow(userId, "jobSources", sourceId, {
+    last_synced_at: nowIso(),
+    last_error: error,
+  });
 }
 
 export async function createRun(input: {
   userId: string;
   sourceId: string | null;
 }): Promise<DiscoveryRunRecord> {
-  const id = randomUUID();
-  const { rows } = await query<Row>(
-    `INSERT INTO job_discovery_runs (id, user_id, source_id) VALUES ($1,$2,$3) RETURNING *`,
-    [id, input.userId, input.sourceId],
-  );
-  return toRun(rows[0]);
+  const id = newId();
+  const row = await saveRow(input.userId, "jobDiscoveryRuns", id, {
+    user_id: input.userId,
+    source_id: input.sourceId,
+    status: "running",
+    jobs_found: 0,
+    jobs_new: 0,
+    jobs_updated: 0,
+    warnings: [],
+    started_at: nowIso(),
+    completed_at: null,
+  });
+  return toRun(row);
 }
 
 export async function completeRun(
@@ -231,30 +258,27 @@ export async function completeRun(
     warnings: string[];
   },
 ): Promise<void> {
-  await query(
-    `UPDATE job_discovery_runs SET status = $3, jobs_found = $4, jobs_new = $5,
-       jobs_updated = $6, warnings = $7::jsonb, completed_at = now()
-     WHERE id = $1 AND user_id = $2`,
-    [
-      runId,
-      userId,
-      input.status,
-      input.jobsFound,
-      input.jobsNew,
-      input.jobsUpdated,
-      JSON.stringify(input.warnings),
-    ],
-  );
+  const existing = await getRow(userId, "jobDiscoveryRuns", runId);
+  if (!existing || asString(existing.user_id) !== userId) return;
+  await patchRow(userId, "jobDiscoveryRuns", runId, {
+    status: input.status,
+    jobs_found: input.jobsFound,
+    jobs_new: input.jobsNew,
+    jobs_updated: input.jobsUpdated,
+    warnings: input.warnings,
+    completed_at: nowIso(),
+  });
 }
 
 export async function listRuns(
   userId: string,
   limit = 20,
 ): Promise<DiscoveryRunRecord[]> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM job_discovery_runs WHERE user_id = $1 ORDER BY started_at DESC LIMIT $2`,
-    [userId, limit],
-  );
+  const rows = await listRows(userId, "jobDiscoveryRuns", {
+    orderBy: "started_at",
+    direction: "desc",
+    limit,
+  });
   return rows.map(toRun);
 }
 
@@ -266,132 +290,142 @@ export async function upsertJobs(
   let newCount = 0;
   let updatedCount = 0;
 
-  await transaction(async (client) => {
-    for (const job of jobs) {
+  await withTransaction(async (tx) => {
+    // Firestore transactions require ALL reads before ANY writes.
+    const planned = jobs.map((job) => {
       const dedupeKey = makeJobDedupeKey(
         job.sourceIdentifier,
         job.applicationUrl,
         sourceId,
       );
-      const { rows } = await client.query<Row>(
-        `INSERT INTO jobs (
-           id, user_id, source_id, source_identifier, dedupe_key, title, employer, description,
-           responsibilities, required_skills, preferred_skills, location, remote_status,
-           salary_min, salary_max, salary_currency, salary_period, salary_text,
-           employment_type, experience_level, experience_years, industry, posted_at,
-           application_deadline, application_url, source_metadata, status, last_checked_at
-         ) VALUES (
-           $1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11::jsonb,$12,$13,$14,$15,$16,$17,$18,
-           $19,$20,$21,$22,$23,$24,$25,$26::jsonb,'active',now()
-         )
-         ON CONFLICT (user_id, dedupe_key) DO UPDATE SET
-           title = EXCLUDED.title, employer = EXCLUDED.employer,
-           description = EXCLUDED.description, responsibilities = EXCLUDED.responsibilities,
-           required_skills = EXCLUDED.required_skills, preferred_skills = EXCLUDED.preferred_skills,
-           location = EXCLUDED.location, remote_status = EXCLUDED.remote_status,
-           salary_min = EXCLUDED.salary_min, salary_max = EXCLUDED.salary_max,
-           salary_currency = EXCLUDED.salary_currency, salary_period = EXCLUDED.salary_period,
-           salary_text = EXCLUDED.salary_text, employment_type = EXCLUDED.employment_type,
-           experience_level = EXCLUDED.experience_level, experience_years = EXCLUDED.experience_years,
-           industry = EXCLUDED.industry, posted_at = EXCLUDED.posted_at,
-           application_deadline = EXCLUDED.application_deadline,
-           application_url = EXCLUDED.application_url, source_metadata = EXCLUDED.source_metadata,
-           status = 'active', last_checked_at = now(), updated_at = now()
-         RETURNING (xmax = 0) AS inserted`,
-        [
-          randomUUID(),
-          userId,
-          sourceId,
-          job.sourceIdentifier,
-          dedupeKey,
-          job.title,
-          job.employer,
-          job.description,
-          JSON.stringify(job.responsibilities),
-          JSON.stringify(job.requiredSkills),
-          JSON.stringify(job.preferredSkills),
-          job.location,
-          job.remoteStatus,
-          job.salaryMin,
-          job.salaryMax,
-          job.salaryCurrency,
-          job.salaryPeriod,
-          job.salaryText,
-          job.employmentType,
-          job.experienceLevel,
-          job.experienceYears,
-          job.industry,
-          job.postedAt,
-          job.applicationDeadline,
-          job.applicationUrl,
-          JSON.stringify(job.sourceMetadata),
-        ],
-      );
-      if (rows[0]?.inserted) newCount += 1;
-      else updatedCount += 1;
+      const id = deterministicId(userId, dedupeKey);
+      return { job, dedupeKey, id };
+    });
+
+    const existingRows = await Promise.all(
+      planned.map((item) => tx.get(userId, "jobs", item.id)),
+    );
+
+    for (let index = 0; index < planned.length; index += 1) {
+      const { job, dedupeKey, id } = planned[index];
+      const existing = existingRows[index];
+      if (existing) updatedCount += 1;
+      else newCount += 1;
+
+      tx.set(userId, "jobs", id, {
+        ...(existing ?? {}),
+        user_id: userId,
+        source_id: sourceId,
+        source_identifier: job.sourceIdentifier,
+        dedupe_key: dedupeKey,
+        title: job.title,
+        employer: job.employer,
+        description: job.description,
+        responsibilities: job.responsibilities,
+        required_skills: job.requiredSkills,
+        preferred_skills: job.preferredSkills,
+        location: job.location,
+        remote_status: job.remoteStatus,
+        salary_min: job.salaryMin,
+        salary_max: job.salaryMax,
+        salary_currency: job.salaryCurrency,
+        salary_period: job.salaryPeriod,
+        salary_text: job.salaryText,
+        employment_type: job.employmentType,
+        experience_level: job.experienceLevel,
+        experience_years: job.experienceYears,
+        industry: job.industry,
+        posted_at: job.postedAt,
+        application_deadline: job.applicationDeadline,
+        application_url: job.applicationUrl,
+        source_metadata: job.sourceMetadata,
+        status: "active",
+        last_checked_at: nowIso(),
+      });
     }
   });
 
   return { newCount, updatedCount };
 }
 
+function includesText(haystack: unknown, needle: string): boolean {
+  return String(haystack ?? "")
+    .toLowerCase()
+    .includes(needle);
+}
+
 export async function listJobs(
   userId: string,
   filters: JobSearchFilters,
 ): Promise<{ jobs: JobRecord[]; total: number }> {
-  const conditions: string[] = [];
-  const values: unknown[] = [];
+  const rows = await listRows(userId, "jobs", { where: { status: filters.status } });
 
-  function param(value: unknown): string {
-    values.push(value);
-    return `$${values.length}`;
-  }
+  const keywords = filters.keywords?.toLowerCase();
+  const title = filters.title?.toLowerCase();
+  const employer = filters.employer?.toLowerCase();
+  const location = filters.location?.toLowerCase();
 
-  conditions.push(`user_id = ${param(userId)}`);
-  conditions.push(`status = ${param(filters.status)}`);
-  if (filters.keywords) {
-    const pattern = param(`%${filters.keywords}%`);
-    conditions.push(
-      `(title ILIKE ${pattern} OR employer ILIKE ${pattern} OR description ILIKE ${pattern})`,
-    );
-  }
-  if (filters.title) conditions.push(`title ILIKE ${param(`%${filters.title}%`)}`);
-  if (filters.employer)
-    conditions.push(`employer ILIKE ${param(`%${filters.employer}%`)}`);
-  if (filters.location)
-    conditions.push(`location ILIKE ${param(`%${filters.location}%`)}`);
-  if (filters.remoteStatus)
-    conditions.push(`remote_status = ${param(filters.remoteStatus)}`);
-  if (filters.employmentType)
-    conditions.push(`employment_type = ${param(filters.employmentType)}`);
-  if (filters.minSalary !== undefined)
-    conditions.push(`salary_max >= ${param(filters.minSalary)}`);
-  if (filters.postedAfter) conditions.push(`posted_at >= ${param(filters.postedAfter)}`);
+  const filtered = rows.filter((row) => {
+    if (asString(row.user_id) !== userId) return false;
+    if (keywords) {
+      const matchesKeyword =
+        includesText(row.title, keywords) ||
+        includesText(row.employer, keywords) ||
+        includesText(row.description, keywords);
+      if (!matchesKeyword) return false;
+    }
+    if (title && !includesText(row.title, title)) return false;
+    if (employer && !includesText(row.employer, employer)) return false;
+    if (location && !includesText(row.location, location)) return false;
+    if (filters.remoteStatus && asString(row.remote_status) !== filters.remoteStatus)
+      return false;
+    if (
+      filters.employmentType &&
+      asString(row.employment_type) !== filters.employmentType
+    ) {
+      return false;
+    }
+    if (filters.minSalary !== undefined) {
+      const salaryMax =
+        row.salary_max === null || row.salary_max === undefined
+          ? null
+          : Number(row.salary_max);
+      if (salaryMax === null || salaryMax < filters.minSalary) return false;
+    }
+    if (filters.postedAfter) {
+      const postedAt = asString(row.posted_at);
+      if (!postedAt || postedAt < filters.postedAfter) return false;
+    }
+    return true;
+  });
 
-  const where = conditions.join(" AND ");
+  filtered.sort((a, b) => {
+    const postedA = asString(a.posted_at);
+    const postedB = asString(b.posted_at);
+    if (postedA !== postedB) {
+      if (postedA === null) return 1;
+      if (postedB === null) return -1;
+      return postedB.localeCompare(postedA);
+    }
+    const createdA = asString(a.created_at) ?? "";
+    const createdB = asString(b.created_at) ?? "";
+    return createdB.localeCompare(createdA);
+  });
 
-  const [rows, count] = await Promise.all([
-    query<Row>(
-      `SELECT * FROM jobs WHERE ${where} ORDER BY posted_at DESC NULLS LAST, created_at DESC
-       LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
-      [...values, filters.limit, filters.offset],
-    ),
-    query<Row>(`SELECT count(*)::int AS total FROM jobs WHERE ${where}`, values),
-  ]);
-
+  const offset = filters.offset ?? 0;
+  const limit = filters.limit ?? 20;
   return {
-    jobs: rows.rows.map(toJob),
-    total: Number(count.rows[0]?.total ?? 0),
+    jobs: filtered.slice(offset, offset + limit).map(toJob),
+    total: filtered.length,
   };
 }
 
 export async function getJob(userId: string, jobId: string): Promise<JobRecord> {
-  const { rows } = await query<Row>(`SELECT * FROM jobs WHERE id = $1 AND user_id = $2`, [
-    jobId,
-    userId,
-  ]);
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Job not found.");
-  return toJob(rows[0]);
+  const row = await getRow(userId, "jobs", jobId);
+  if (!row || asString(row.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Job not found.");
+  }
+  return toJob(row);
 }
 
 export async function updateJobStatus(
@@ -400,14 +434,18 @@ export async function updateJobStatus(
   status: JobStatus,
   reason?: string,
 ): Promise<JobRecord> {
-  const { rows } = await query<Row>(
-    `UPDATE jobs SET status = $3,
-       source_metadata = source_metadata || $4::jsonb, last_checked_at = now(), updated_at = now()
-     WHERE id = $1 AND user_id = $2 RETURNING *`,
-    [jobId, userId, status, JSON.stringify({ statusReason: reason ?? null })],
-  );
-  if (!rows[0]) throw new AppError("NOT_FOUND", "Job not found.");
-  return toJob(rows[0]);
+  const existing = await getRow(userId, "jobs", jobId);
+  if (!existing || asString(existing.user_id) !== userId) {
+    throw new AppError("NOT_FOUND", "Job not found.");
+  }
+  const sourceMetadata = asJson<Record<string, unknown>>(existing.source_metadata, {});
+  const row = await patchRow(userId, "jobs", jobId, {
+    status,
+    source_metadata: { ...sourceMetadata, statusReason: reason ?? null },
+    last_checked_at: nowIso(),
+  });
+  if (!row) throw new AppError("NOT_FOUND", "Job not found.");
+  return toJob(row);
 }
 
 export async function listActiveJobsForSource(
@@ -415,10 +453,20 @@ export async function listActiveJobsForSource(
   sourceId: string,
   limit: number,
 ): Promise<JobRecord[]> {
-  const { rows } = await query<Row>(
-    `SELECT * FROM jobs WHERE user_id = $1 AND source_id = $2 AND status = 'active'
-     ORDER BY last_checked_at ASC NULLS FIRST, created_at ASC LIMIT $3`,
-    [userId, sourceId, limit],
-  );
-  return rows.map(toJob);
+  const rows = await listRows(userId, "jobs", {
+    where: { source_id: sourceId, status: "active" },
+  });
+  rows.sort((a, b) => {
+    const checkedA = asString(a.last_checked_at);
+    const checkedB = asString(b.last_checked_at);
+    if (checkedA !== checkedB) {
+      if (checkedA === null) return -1; // NULLS FIRST
+      if (checkedB === null) return 1;
+      return checkedA.localeCompare(checkedB);
+    }
+    const createdA = asString(a.created_at) ?? "";
+    const createdB = asString(b.created_at) ?? "";
+    return createdA.localeCompare(createdB);
+  });
+  return rows.slice(0, limit).map(toJob);
 }
