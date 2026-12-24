@@ -186,7 +186,7 @@ Live Firebase inspection (`jobhunter-583de`): Auth has 2 Google users; Firestore
 
 Production readiness is **NO-GO** until these are closed (see `docs/11-production-readiness.md`, `docs/12-deployment-runbook.md` §3.1, `docs/13-final-test-report.md`):
 
-1. **Cloudflare auth / deploy:** `npx wrangler whoami` is unauthenticated (token refresh returned `invalid_grant`). User opted to log in/configure themselves. After pushing `16126f3`, the live Worker serves `/dashboard` → 307 `/login`, `/login` → 200, `/api/me` → 401, but `/api/jobs`, `/api/matches`, `/api/documents`, and `/api/automation` still return 500 (the old `genkit`/`express` build). A fresh Cloudflare build/deploy of `main` (`16126f3` or newer) is required so those routes return 401 when unauthenticated.
+1. **Cloudflare auth / deploy:** `npx wrangler whoami` is unauthenticated (token refresh returned `invalid_grant`), so the user opted to log in/configure themselves. Cloudflare CI has since deployed `main`: live `/login` → 200, protected pages → 307 `/login?next=...`, and all unauthenticated API routes → 401 (no 500s). Authenticated flows still require the secrets/domains listed below.
 2. **Cloudflare Worker vars/secrets not set:** public `NEXT_PUBLIC_*` + `APP_URL`, and secrets `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`, `FIREBASE_STORAGE_BUCKET`, `GEMINI_API_KEY` (and `INTERNAL_TASK_TOKEN` if internal endpoints are used).
 3. **Firebase Storage bucket not provisioned:** create `jobhunter-583de.firebasestorage.app` and deploy `storage.rules`.
 4. **Firebase Auth Authorized domains:** add `jobhunter.leo-blixt77.workers.dev` (or custom domain).
