@@ -43,10 +43,19 @@ export function getFirebaseAdmin(): FirebaseAdminServices {
   if (services) return services;
 
   const env = getServerEnv();
-  if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
-    throw new Error(
-      "Firebase Admin credentials are missing (FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY).",
-    );
+  const missing = [
+    !env.FIREBASE_CLIENT_EMAIL ? "FIREBASE_CLIENT_EMAIL" : null,
+    !env.FIREBASE_PRIVATE_KEY ? "FIREBASE_PRIVATE_KEY" : null,
+  ].filter(Boolean);
+  if (missing.length > 0) {
+    console.error("[firebase/server] missing_admin_credentials", {
+      scope: "firebase/server",
+      step: "missing_admin_credentials",
+      missing,
+      hasProjectId: Boolean(env.FIREBASE_PROJECT_ID),
+      hasStorageBucket: Boolean(env.FIREBASE_STORAGE_BUCKET),
+    });
+    throw new Error(`Firebase Admin credentials are missing (${missing.join(", ")}).`);
   }
 
   const existing = getApps()[0];
