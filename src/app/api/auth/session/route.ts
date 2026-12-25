@@ -134,7 +134,23 @@ export async function POST(request: NextRequest) {
     logAuthSession("info", step);
     return response;
   } catch (error) {
-    const details = { step, error: errorDetails(error) };
+    // Presence flags only — never include environment values, tokens, or private keys.
+    const envKeys = [
+      "FIREBASE_PROJECT_ID",
+      "FIREBASE_CLIENT_EMAIL",
+      "FIREBASE_PRIVATE_KEY",
+      "FIREBASE_STORAGE_BUCKET",
+      "GEMINI_API_KEY",
+      "APP_URL",
+      "NEXT_PUBLIC_FIREBASE_PROJECT_ID",
+    ];
+    const envPresent = Object.fromEntries(
+      envKeys.map((key) => [
+        key,
+        typeof process.env[key] === "string" && process.env[key].length > 0,
+      ]),
+    );
+    const details = { step, error: errorDetails(error), envPresent };
     logAuthSession("error", step, { error: details.error });
     if (error instanceof AppError || error instanceof z.ZodError) {
       return apiError(error);
