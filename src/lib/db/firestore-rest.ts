@@ -1,6 +1,10 @@
 import "server-only";
 
 import { getServerEnv } from "@/env";
+import {
+  FIRESTORE_SCOPE,
+  getServiceAccountAccessToken,
+} from "@/lib/firebase/service-account-token";
 
 type FirestoreValue = Record<string, unknown>;
 type Fields = Record<string, FirestoreValue>;
@@ -12,8 +16,6 @@ type WriteOp =
 
 export type RestRow = Record<string, unknown> & { id: string; path?: string };
 
-let cachedToken: { value: string; expiresAt: number } | null = null;
-
 function encodePath(path: string): string {
   return path
     .split("/")
@@ -22,91 +24,9 @@ function encodePath(path: string): string {
     .join("/");
 }
 
-function base64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function pemToDer(pem: string): Uint8Array {
-  const body = pem
-    .replace(/\\n/g, "\n")
-    .replace(/-----BEGIN [A-Z ]+-----/g, "")
-    .replace(/-----END [A-Z ]+-----/g, "")
-    .replace(/\s+/g, "");
-  const binary = atob(body);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
-async function createAccessToken(): Promise<{ value: string; expiresAt: number }> {
-  const env = getServerEnv();
-  const projectId = env.FIREBASE_PROJECT_ID;
-  const clientEmail = env.FIREBASE_CLIENT_EMAIL;
-  const privateKey = env.FIREBASE_PRIVATE_KEY;
-  if (!projectId || !clientEmail || !privateKey) {
-    throw new Error(
-      "Firestore Admin credentials are missing (FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY).",
-    );
-  }
-
-  const now = Math.floor(Date.now() / 1000);
-  const header = base64Url(
-    new TextEncoder().encode(JSON.stringify({ alg: "RS256", typ: "JWT" })),
-  );
-  const claim = base64Url(
-    new TextEncoder().encode(
-      JSON.stringify({
-        iss: clientEmail,
-        sub: clientEmail,
-        aud: "https://oauth2.googleapis.com/token",
-        scope: "https://www.googleapis.com/auth/datastore",
-        iat: now,
-        exp: now + 3600,
-      }),
-    ),
-  );
-  const signingInput = `${header}.${claim}`;
-  const key = await crypto.subtle.importKey(
-    "pkcs8",
-    pemToDer(privateKey) as BufferSource,
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const signature = await crypto.subtle.sign(
-    "RSASSA-PKCS1-v1_5",
-    key,
-    new TextEncoder().encode(signingInput),
-  );
-  const assertion = `${signingInput}.${base64Url(new Uint8Array(signature))}`;
-
-  const response = await fetch("https://oauth2.googleapis.com/token", {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-      assertion,
-    }),
-  });
-  if (!response.ok) {
-    throw new Error(
-      `Firebase OAuth token request failed (${response.status}): ${await response.text()}`,
-    );
-  }
-  const payload = (await response.json()) as { access_token: string; expires_in: number };
-  return {
-    value: payload.access_token,
-    expiresAt: Date.now() + Math.max(1, payload.expires_in - 300) * 1000,
-  };
-}
-
 async function accessToken(): Promise<string> {
-  if (!cachedToken || cachedToken.expiresAt <= Date.now()) {
-    cachedToken = await createAccessToken();
-  }
-  return cachedToken.value;
+  const token = await getServiceAccountAccessToken(FIRESTORE_SCOPE);
+  return token.access_token;
 }
 
 function documentsName(): string {

@@ -1,60 +1,72 @@
 import "server-only";
 
 import {
-  cert,
   getApps,
   initializeApp,
   type App,
-  applicationDefault,
+  type Credential,
+  type GoogleOAuthAccessToken,
 } from "firebase-admin/app";
 import { getAuth, type Auth } from "firebase-admin/auth";
 import { getStorage, type Storage } from "firebase-admin/storage";
 import { getServerEnv } from "@/env";
+import { getServiceAccountAccessToken } from "@/lib/firebase/service-account-token";
 
 export type FirebaseAdminServices = {
   app: App;
   auth: Auth;
+  /** Lazily initialized; @google-cloud/storage can fail in workerd contexts where Auth still works. */
   storage: Storage;
 };
+
+/**
+ * Workerd-compatible Firebase Admin credential.
+ *
+ * The default `cert()` credential uses google-auth-library/gaxios with
+ * node:crypto/node:https, which cannot refresh OAuth tokens in Cloudflare
+ * Workers. WebCrypto RS256 + global fetch works in both Node and workerd.
+ */
+class WorkersServiceAccountCredential implements Credential {
+  async getAccessToken(): Promise<GoogleOAuthAccessToken> {
+    return getServiceAccountAccessToken();
+  }
+}
 
 let services: FirebaseAdminServices | null = null;
 
 /**
- * Initializes Firebase Admin SDK for server-side use.
- *
- * Uses service account credentials when provided; otherwise falls back to
- * Application Default Credentials (recommended for managed environments).
+ * Initializes Firebase Admin SDK for server-side use on Cloudflare Workers.
+ * Requires FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY Worker secrets;
+ * Application Default Credentials are unavailable on Workers.
  */
 export function getFirebaseAdmin(): FirebaseAdminServices {
   if (services) return services;
 
   const env = getServerEnv();
+  if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
+    throw new Error(
+      "Firebase Admin credentials are missing (FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY).",
+    );
+  }
+
   const existing = getApps()[0];
 
   const app =
     existing ??
-    initializeApp(
-      env.FIREBASE_CLIENT_EMAIL && env.FIREBASE_PRIVATE_KEY
-        ? {
-            credential: cert({
-              projectId: env.FIREBASE_PROJECT_ID,
-              clientEmail: env.FIREBASE_CLIENT_EMAIL,
-              privateKey: env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, "\n"),
-            }),
-            projectId: env.FIREBASE_PROJECT_ID,
-            storageBucket: env.FIREBASE_STORAGE_BUCKET,
-          }
-        : {
-            credential: applicationDefault(),
-            projectId: env.FIREBASE_PROJECT_ID,
-            storageBucket: env.FIREBASE_STORAGE_BUCKET,
-          },
-    );
+    initializeApp({
+      credential: new WorkersServiceAccountCredential(),
+      projectId: env.FIREBASE_PROJECT_ID,
+      storageBucket: env.FIREBASE_STORAGE_BUCKET,
+    });
 
+  let storageInstance: Storage | null = null;
   services = {
     app,
     auth: getAuth(app),
-    storage: getStorage(app),
+    get storage() {
+      if (!storageInstance) storageInstance = getStorage(app);
+      return storageInstance;
+    },
   };
 
   return services;
