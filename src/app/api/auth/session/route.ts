@@ -1,4 +1,4 @@
-import { NextRequest } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { apiError, apiSuccess } from "@/lib/api-response";
 import {
@@ -45,9 +45,21 @@ type ErrorDetails = {
   cause?: ErrorDetails;
 };
 
+function sanitizeMessage(message: string): string {
+  return message
+    .replace(/-----BEGIN [A-Z ]+-----[\s\S]*?-----END [A-Z ]+-----/g, "[PRIVATE_KEY]")
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[TOKEN]")
+    .replace(/Bearer\s+[^\s]+/gi, "Bearer [TOKEN]")
+    .slice(0, 400);
+}
+
 function errorDetails(error: unknown): ErrorDetails {
   if (error instanceof AppError) {
-    return { name: error.name, code: error.code, message: error.message };
+    return {
+      name: error.name,
+      code: error.code,
+      message: sanitizeMessage(error.message),
+    };
   }
   if (error && typeof error === "object") {
     const e = error as {
@@ -60,12 +72,12 @@ function errorDetails(error: unknown): ErrorDetails {
     return {
       name: typeof e.name === "string" ? e.name : "Error",
       code: typeof e.code === "string" ? e.code : undefined,
-      message: typeof e.message === "string" ? e.message : String(error),
+      message: sanitizeMessage(typeof e.message === "string" ? e.message : String(error)),
       status: typeof e.status === "number" ? e.status : undefined,
       cause: e.cause && typeof e.cause === "object" ? errorDetails(e.cause) : undefined,
     };
   }
-  return { name: "Error", message: String(error) };
+  return { name: "Error", message: sanitizeMessage(String(error)) };
 }
 
 export async function POST(request: NextRequest) {
@@ -117,12 +129,29 @@ export async function POST(request: NextRequest) {
       emailVerified: decoded.email_verified === true,
     });
     response.cookies.set(SESSION_COOKIE, sessionCookie, sessionCookieOptions());
+    response.headers.set("x-auth-session-diagnostics", "webcrypto-v2");
     step = "response_ready";
     logAuthSession("info", step);
     return response;
   } catch (error) {
-    logAuthSession("error", step, { error: errorDetails(error) });
-    return apiError(error);
+    const details = { step, error: errorDetails(error) };
+    logAuthSession("error", step, { error: details.error });
+    if (error instanceof AppError || error instanceof z.ZodError) {
+      return apiError(error);
+    }
+    return NextResponse.json(
+      {
+        error: {
+          code: "INTERNAL_ERROR",
+          message: "An unexpected error occurred. Please try again.",
+          diagnostics: details,
+        },
+      },
+      {
+        status: 500,
+        headers: { "x-auth-session-diagnostics": "webcrypto-v2" },
+      },
+    );
   }
 }
 
